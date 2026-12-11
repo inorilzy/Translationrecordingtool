@@ -4,6 +4,7 @@ import { getAllWebviewWindows } from '@tauri-apps/api/webviewWindow'
 import { disable as disableAutostart, enable as enableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart'
 import { useMessage } from 'naive-ui'
 import type { SelectOption } from 'naive-ui'
+import { shortcutFromKeyEvent } from './shortcut-capture'
 import {
   CheckCircle2,
   CloudCog,
@@ -203,21 +204,8 @@ function isMacPlatform() {
 }
 
 function captureShortcut(event: KeyboardEvent, target: 'global' | 'screenshot') {
-  const keys: string[] = []
-
-  if (event.ctrlKey) keys.push('Ctrl')
-  if (event.altKey) keys.push('Alt')
-  if (event.shiftKey) keys.push('Shift')
-  if (event.metaKey) keys.push(isMacPlatform() ? 'Command' : 'Super')
-
-  const mainKey = event.key
-  if (!['Control', 'Alt', 'Shift', 'Meta'].includes(mainKey)) {
-    keys.push(mainKey.toUpperCase())
-  }
-
-  const isFunctionKey = /^F([1-9]|1[0-9]|2[0-4])$/.test(mainKey.toUpperCase())
-  if (keys.length >= 2 || isFunctionKey) {
-    const newShortcut = keys.join('+')
+  const newShortcut = shortcutFromKeyEvent(event, isMacPlatform())
+  if (newShortcut) {
     if (target === 'global') {
       config.value.globalShortcut = newShortcut
       saveGlobalShortcut()

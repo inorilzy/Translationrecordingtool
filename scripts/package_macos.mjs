@@ -24,15 +24,39 @@ function run(command, args) {
 
 await mkdir(OUT_DIR, { recursive: true })
 
-// Re-sign ad-hoc so the bundle's resource seal stays consistent after Tauri
-// copied the models, dictionary and ONNX Runtime dylib into Contents/Resources.
+// Re-sign so the bundle's resource seal stays consistent after Tauri copied
+// the models, dictionary and ONNX Runtime dylib into Contents/Resources.
+//
+// macOS ties Accessibility / Screen Recording grants to the code signature.
+// An ad-hoc signature changes on every build, so grants are lost each time.
+// Signing with a stable local certificate keeps them across rebuilds. Set
+// MACOS_SIGNING_IDENTITY to override; falls back to ad-hoc ("-") when the
+// default local identity is not installed (e.g. on CI).
+const LOCAL_IDENTITY = 'translation-tool Local Signing'
+
+function resolveSigningIdentity() {
+  if (process.env.MACOS_SIGNING_IDENTITY) return process.env.MACOS_SIGNING_IDENTITY
+  try {
+    const identities = execFileSync('security', ['find-identity', '-v', '-p', 'codesigning'], {
+      encoding: 'utf8',
+    })
+    if (identities.includes(`"${LOCAL_IDENTITY}"`)) return LOCAL_IDENTITY
+  } catch {
+    // `security` unavailable: fall through to ad-hoc.
+  }
+  return '-'
+}
+
+const identity = resolveSigningIdentity()
+console.log(`[macos] signing identity: ${identity === '-' ? 'ad-hoc' : identity}`)
+
 run('codesign', [
   '--force',
   '--sign',
-  '-',
+  identity,
   join(APP, 'Contents', 'Resources', 'binaries', 'onnxruntime.dylib'),
 ])
-run('codesign', ['--force', '--deep', '--sign', '-', APP])
+run('codesign', ['--force', '--deep', '--sign', identity, APP])
 run('codesign', ['--verify', '--deep', '--strict', APP])
 
 const zipPath = join(OUT_DIR, `${baseName}-portable.zip`)

@@ -137,16 +137,24 @@ mod platform {
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
         fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+        fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
         fn AXUIElementCopyAttributeValue(
             element: AXUIElementRef,
             attribute: CFStringRef,
             value: *mut CFTypeRef,
+        ) -> AXError;
+        fn AXUIElementSetAttributeValue(
+            element: AXUIElementRef,
+            attribute: CFStringRef,
+            value: CFTypeRef,
         ) -> AXError;
         fn AXIsProcessTrustedWithOptions(options: core_foundation::dictionary::CFDictionaryRef)
             -> bool;
     }
 
     const MAX_TEXT_ATTRIBUTE_ANCESTOR_DEPTH: usize = 12;
+    const FOCUS_RETRY_ATTEMPTS: usize = 6;
+    const FOCUS_RETRY_DELAY_MS: u64 = 50;
 
     /// Returns whether the process may use the Accessibility API. The first
     /// call also asks macOS to surface the app in Privacy & Security settings.
@@ -183,6 +191,47 @@ mod platform {
         Some(text)
     }
 
+    /// The system-wide `AXFocusedUIElement` query fails with
+    /// kAXErrorCannotComplete for Chrome and other Chromium/Electron apps,
+    /// while the same query against the frontmost app's own AX element works.
+    /// So fall back to the frontmost application by pid, and ask it to enable
+    /// its accessibility tree (`AXManualAccessibility`) in case it is off.
+    fn focused_element(system: AXUIElementRef) -> Option<CFTypeRef> {
+        if let Some(element) = copy_attribute(system, "AXFocusedUIElement") {
+            return Some(element);
+        }
+
+        let pid = objc2_app_kit::NSWorkspace::sharedWorkspace()
+            .frontmostApplication()?
+            .processIdentifier();
+        let app = unsafe { AXUIElementCreateApplication(pid) };
+        if app.is_null() {
+            return None;
+        }
+
+        let mut element = copy_attribute(app, "AXFocusedUIElement");
+        if element.is_none() {
+            let attribute = CFString::new("AXManualAccessibility");
+            let enabled = CFBoolean::true_value();
+            unsafe {
+                AXUIElementSetAttributeValue(
+                    app,
+                    attribute.as_concrete_TypeRef(),
+                    enabled.as_CFTypeRef(),
+                );
+            }
+            for _ in 0..FOCUS_RETRY_ATTEMPTS {
+                std::thread::sleep(std::time::Duration::from_millis(FOCUS_RETRY_DELAY_MS));
+                element = copy_attribute(app, "AXFocusedUIElement");
+                if element.is_some() {
+                    break;
+                }
+            }
+        }
+        unsafe { CFRelease(app as CFTypeRef) };
+        element
+    }
+
     pub fn read_selected_text() -> Result<String, String> {
         ensure_accessibility_permission()?;
 
@@ -191,7 +240,7 @@ mod platform {
             return Err("初始化 macOS 辅助功能接口失败".to_string());
         }
 
-        let focused = copy_attribute(system, "AXFocusedUIElement");
+        let focused = focused_element(system);
         unsafe { CFRelease(system as CFTypeRef) };
         let Some(first_element) = focused else {
             return Err("未能获取当前焦点控件".to_string());

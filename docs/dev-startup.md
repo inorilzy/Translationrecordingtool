@@ -68,6 +68,37 @@ npm run tauri -- dev --config src-tauri/tauri.ocr-native.macos.conf.json
 
 首次使用划词翻译时，macOS 会要求“辅助功能”权限；首次截图 OCR 需要“屏幕与系统音频录制”权限；ad-hoc 签名的构建不会被系统自动加入列表，需要在该设置页点“+”手动添加应用，授权后退出并重新启动应用。若截图预览全黑，通常是屏幕录制权限未生效，而不是模型或截图区域问题。
 
+从终端运行 `tauri dev` 时，权限记在终端程序（Terminal / iTerm）名下：给终端授权一次即可，之后重启开发版无需再授权。
+
+### 保持打包版权限（本机自签名证书）
+
+macOS 把权限绑定到代码签名。ad-hoc 签名每次构建都会变，重新打包后权限就会失效。`scripts/package_macos.mjs` 会优先使用钥匙串里名为 `translation-tool Local Signing` 的代码签名证书（也可用环境变量 `MACOS_SIGNING_IDENTITY` 指定其它证书）；找不到时退回 ad-hoc。用这个证书签名后，只需授权一次，后续重新打包权限仍然有效。
+
+创建证书（每台机器一次，最后一步会弹出系统密码框）：
+
+```bash
+cat > /tmp/sign.cfg <<'EOF'
+[req]
+distinguished_name=dn
+x509_extensions=ext
+prompt=no
+[dn]
+CN=translation-tool Local Signing
+[ext]
+basicConstraints=critical,CA:false
+keyUsage=critical,digitalSignature
+extendedKeyUsage=critical,codeSigning
+EOF
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout /tmp/sign.key -out /tmp/sign.pem -config /tmp/sign.cfg
+openssl pkcs12 -export -legacy -inkey /tmp/sign.key -in /tmp/sign.pem -out /tmp/sign.p12 -passout pass:tmp -name "translation-tool Local Signing"
+security import /tmp/sign.p12 -k ~/Library/Keychains/login.keychain-db -P tmp -T /usr/bin/codesign
+security add-trusted-cert -r trustRoot -p codeSign -k ~/Library/Keychains/login.keychain-db /tmp/sign.pem
+rm -f /tmp/sign.key /tmp/sign.p12
+security find-identity -v -p codesigning   # 应能看到该证书
+```
+
+从 ad-hoc 切换到该证书后，需要在“辅助功能”和“屏幕与系统音频录制”里删除旧的 translation-tool 条目并重新添加一次。
+
 打包：
 
 ```bash
