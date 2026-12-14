@@ -16,11 +16,13 @@ use crate::{
 
 /// UI Automation 无法给出选文时的弹窗提示。
 /// 工单09：不再自动模拟 Ctrl+C 读取/恢复剪贴板，改由用户手动复制后走现有剪贴板翻译。
-const MANUAL_COPY_HINT: &str = "未能直接读取选中文本（当前应用可能不支持 UI Automation）。\
-请手动复制后在主窗口使用“剪贴板翻译”，或在设置中开启“UI Automation 读取失败时，自动复制并翻译”。";
+pub(crate) const ACCESSIBILITY_HINT: &str =
+    "未获得辅助功能权限。请在“系统设置 → 隐私与安全性 → 辅助功能”中勾选 translation-tool 后重试";
+const MANUAL_COPY_HINT: &str = "未能直接读取选中文本（当前应用可能不支持选区读取）。\
+请手动复制后在主窗口使用“剪贴板翻译”，或在设置中开启“选区读取失败时，自动复制并翻译”。";
 
 /// 已开启剪贴板回退但模拟复制本身出错时的提示。
-const FALLBACK_FAILED_HINT: &str = "未能读取选中文本：UI Automation 不可用，且自动复制失败。\
+const FALLBACK_FAILED_HINT: &str = "未能读取选中文本：选区读取不可用，且自动复制失败。\
 请手动复制后在主窗口使用“剪贴板翻译”。";
 
 pub fn register_shortcut_handler(
@@ -79,6 +81,7 @@ pub fn handle_shortcut(app: tauri::AppHandle, popup_state: Arc<RwLock<PopupRunti
             Ok(Some(text)) => Ok(Some(text)),
             // UIA 读不到或选区为空时，若用户开启了回退，则尝试复制。
             // 部分应用（如 Chrome PDF）支持 TextPattern 却报告空选区，所以空选区也要走回退。
+            Err(ACCESSIBILITY_HINT) => Err(ACCESSIBILITY_HINT),
             _ if fallback_enabled => {
                 info!("UI Automation 未读到选区，尝试剪贴板回退");
                 crate::selection_fallback::copy_selection_and_read(&app).map_err(|error| {
@@ -134,17 +137,26 @@ pub fn handle_screenshot_shortcut(
     app: tauri::AppHandle,
     popup_state: Arc<RwLock<PopupRuntimeState>>,
 ) {
+    let Ok((session, request_id)) =
+        crate::screenshot::SelectionSessionGuard::start(|| next_popup_request_id(&popup_state))
+    else {
+        return;
+    };
     tauri::async_runtime::spawn(async move {
         info!("开始执行截图 OCR 翻译流程");
-        let request_id = next_popup_request_id(&popup_state);
-        let capture = match crate::screenshot::select_and_capture_with_area(app.clone()).await {
-            Ok(capture) => capture,
-            Err(error) => {
-                warn!("截图选择取消或失败: {}", error);
-                close_if_active(&app, &popup_state, request_id);
-                return;
-            }
-        };
+        let capture =
+            match crate::screenshot::select_and_capture_with_area(app.clone(), session).await {
+                Ok(capture) => capture,
+                Err(error) => {
+                    if error == "已取消截图选择" {
+                        close_if_active(&app, &popup_state, request_id);
+                    } else {
+                        let anchor = point_anchor(get_cursor_position());
+                        let _ = show_popup_failure(&app, &popup_state, request_id, anchor, error);
+                    }
+                    return;
+                }
+            };
 
         if !is_active_popup_request(&popup_state, request_id) {
             return;
@@ -298,8 +310,9 @@ where
             info!("UI Automation 未读取到选中文本，视为未选中");
             Ok(None)
         }
-        Err(error) => {
-            warn!("UI Automation 读取选中文本失败，提示用户手动复制: {}", error);
+        Err(error) if error == ACCESSIBILITY_HINT => Err(ACCESSIBILITY_HINT),
+        Err(_) => {
+            warn!("读取选中文本失败，提示用户手动复制");
             Err(MANUAL_COPY_HINT)
         }
     }
@@ -360,6 +373,14 @@ mod tests {
     }
 
     #[test]
+    fn accessibility_denial_preserves_specific_permission_instructions() {
+        assert_eq!(
+            read_selection_for_popup(|| Err(ACCESSIBILITY_HINT.into())),
+            Err(ACCESSIBILITY_HINT)
+        );
+    }
+
+    #[test]
     fn manual_copy_hint_points_to_existing_clipboard_translation() {
         assert!(MANUAL_COPY_HINT.contains("手动复制"));
         assert!(MANUAL_COPY_HINT.contains("剪贴板翻译"));
@@ -385,7 +406,10 @@ mod tests {
             ("shortcut_handler.rs", include_str!("shortcut_handler.rs")),
             ("clipboard.rs", include_str!("clipboard.rs")),
             ("selection_reader.rs", include_str!("selection_reader.rs")),
-            ("translation_workflow.rs", include_str!("translation_workflow.rs")),
+            (
+                "translation_workflow.rs",
+                include_str!("translation_workflow.rs"),
+            ),
             ("lib.rs", include_str!("lib.rs")),
         ];
         for (name, source) in sources {

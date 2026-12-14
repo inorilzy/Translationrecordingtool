@@ -5,7 +5,7 @@ use std::{
 };
 
 use parking_lot::RwLock;
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
     database::{open_translations_connection, save_translation_in_connection, TranslationRecord},
@@ -69,7 +69,10 @@ pub struct ImageOverlayTranslation {
     pub record: TranslationRecord,
 }
 
-pub fn align_overlay_blocks(blocks: &[OcrTextBlock], translated_text: &str) -> Vec<OverlayTextBlock> {
+pub fn align_overlay_blocks(
+    blocks: &[OcrTextBlock],
+    translated_text: &str,
+) -> Vec<OverlayTextBlock> {
     if blocks.is_empty() {
         return Vec::new();
     }
@@ -137,7 +140,11 @@ pub enum WorkflowStage {
     Failed { message: String },
 }
 
+type DeferSupplement = Arc<dyn Fn(TranslationRecord, OfflineDictionaryEntry) + Send + Sync>;
+
+#[derive(Clone)]
 pub struct TranslationWorkflow<D, P, R, S, O> {
+    defer_supplement: Option<DeferSupplement>,
     dictionary: D,
     providers: P,
     repository: R,
@@ -155,6 +162,7 @@ where
 {
     pub fn new(dictionary: D, providers: P, repository: R, settings: S, ocr: O) -> Self {
         Self {
+            defer_supplement: None,
             dictionary,
             providers,
             repository,
@@ -196,14 +204,22 @@ where
             &self.providers,
             config,
             text,
+            self.defer_supplement.is_some(),
             |stage| {
                 match stage {
                     ResolutionStage::InputAccepted { text } => {
                         report(WorkflowStage::InputAccepted { text });
                     }
-                    ResolutionStage::LocalResultAvailable(result) => {
+                    ResolutionStage::LocalResultAvailable(result, entry) => {
                         let record = self.repository.save_new(&result)?;
                         report(WorkflowStage::LocalResultAvailable(record.clone()));
+                        if let Some(dispatch) = self
+                            .defer_supplement
+                            .as_ref()
+                            .filter(|_| !config.suppress_supplement)
+                        {
+                            dispatch(record.clone(), entry);
+                        }
                         persisted = Some(record);
                     }
                     ResolutionStage::EnrichmentAvailable(result) => {
@@ -218,11 +234,10 @@ where
                         report(WorkflowStage::RemoteTranslationInProgress);
                     }
                     ResolutionStage::Completed(result) => {
+                        // Local/enriched stages have already committed. In particular
+                        // a superseded enrichment can return a *newer* row here.
                         let record = match persisted.as_ref() {
-                            Some(existing) if existing.has_same_content_as(&result) => {
-                                existing.clone()
-                            }
-                            Some(existing) => self.repository.update(existing, &result)?,
+                            Some(existing) => existing.clone(),
                             None => self.repository.save_new(&result)?,
                         };
                         report(WorkflowStage::Completed(record.clone()));
@@ -381,9 +396,7 @@ impl ProviderGateway for AppProviderGateway {
                 }
                 "google" => {
                     if config.google_api_key.trim().is_empty() {
-                        return Err(
-                            "使用 Google 翻译需要配置 API Key，请在设置中配置".to_string(),
-                        );
+                        return Err("使用 Google 翻译需要配置 API Key，请在设置中配置".to_string());
                     }
                     translator::translate_with_google(text, &config.google_api_key).await
                 }
@@ -469,6 +482,43 @@ pub type AppTranslationWorkflow = TranslationWorkflow<
     ManagedRuntimeSettings,
     AppOcrGateway,
 >;
+
+impl AppTranslationWorkflow {
+    /// Main commands return their persisted local record immediately, including OCR.
+    /// Popups keep the existing cancellable stream of local and enriched stages.
+    pub fn for_main(&self) -> Self {
+        let mut workflow = self.clone();
+        let repository = self.repository.clone();
+        workflow.defer_supplement = Some(Arc::new(move |record, entry| {
+            let repo = repository.clone();
+            tauri::async_runtime::spawn(async move {
+                let Ok(Some(supplement)) =
+                    translator::fetch_free_dictionary_supplement(&record.source_text).await
+                else {
+                    return;
+                };
+                let merged =
+                    local_dictionary::merge_free_dictionary_supplement(entry, Some(supplement));
+                let enriched = record
+                    .to_result()
+                    .with_content(translation_flow::content_from_dictionary_entry(merged));
+                if record.has_same_content_as(&enriched) {
+                    return;
+                }
+                let Ok(saved) = repo.update(&record, &enriched) else {
+                    tracing::warn!("本地单词补全未能写入，保留原结果");
+                    return;
+                };
+                if saved.access_count == record.access_count && saved.id == record.id {
+                    if let Some(window) = repo.app.get_webview_window("main") {
+                        let _ = window.emit("translation-enriched", saved);
+                    }
+                }
+            });
+        }));
+        workflow
+    }
+}
 
 pub fn create_app_workflow(
     app: AppHandle,
@@ -823,6 +873,43 @@ mod tests {
     }
 
     #[test]
+    fn deferred_local_result_returns_without_waiting_for_network() {
+        tauri::async_runtime::block_on(async {
+            let mut workflow = TranslationWorkflow::new(
+                FakeDictionary {
+                    local: Some(local_entry()),
+                    supplements: Mutex::new(VecDeque::from([Ok(Some(supplement()))])),
+                    cancel_after_fetch: None,
+                },
+                FakeProviders::default(),
+                FakeRepository::default(),
+                settings("youdao"),
+                FakeOcr {
+                    result: Mutex::new(VecDeque::new()),
+                },
+            );
+            let scheduled = Arc::new(Mutex::new(None));
+            let job = scheduled.clone();
+            workflow.defer_supplement = Some(Arc::new(move |record, _| *job.lock() = Some(record)));
+            let result = workflow
+                .translate_text("hello", &mut |_| {}, &|| false)
+                .await
+                .unwrap();
+            assert_eq!(*scheduled.lock(), Some(result));
+            *scheduled.lock() = None;
+            workflow.settings.translation.write().suppress_supplement = true;
+            workflow
+                .translate_text("hello", &mut |_| {}, &|| false)
+                .await
+                .unwrap();
+            assert!(scheduled.lock().is_none());
+            assert_eq!(workflow.dictionary.supplements.lock().len(), 1);
+            assert_eq!(*workflow.repository.saves.lock(), 2);
+            assert_eq!(*workflow.repository.updates.lock(), 0);
+        });
+    }
+
+    #[test]
     fn equal_local_and_completed_results_do_not_update_persistence() {
         tauri::async_runtime::block_on(async {
             let workflow = TranslationWorkflow::new(
@@ -939,7 +1026,9 @@ mod tests {
                 },
                 FakeRepository::default(),
                 settings("youdao"),
-                FakeOcr { result: Mutex::new(VecDeque::from([Ok(fake_ocr_text("  screenshot text  "))])), },
+                FakeOcr {
+                    result: Mutex::new(VecDeque::from([Ok(fake_ocr_text("  screenshot text  "))])),
+                },
             );
             let mut stages = Vec::new();
 
@@ -974,7 +1063,9 @@ mod tests {
                 },
                 FakeRepository::default(),
                 settings("youdao"),
-                FakeOcr { result: Mutex::new(VecDeque::from([Ok(fake_ocr_text("  recognized text  "))])), },
+                FakeOcr {
+                    result: Mutex::new(VecDeque::from([Ok(fake_ocr_text("  recognized text  "))])),
+                },
             );
             let mut stages = Vec::new();
 
@@ -1009,7 +1100,9 @@ mod tests {
                 FakeProviders::default(),
                 FakeRepository::default(),
                 settings("youdao"),
-                FakeOcr { result: Mutex::new(VecDeque::from([Ok(fake_ocr_text("   "))])), },
+                FakeOcr {
+                    result: Mutex::new(VecDeque::from([Ok(fake_ocr_text("   "))])),
+                },
             );
             let mut stages = Vec::new();
 
@@ -1031,8 +1124,20 @@ mod tests {
     #[test]
     fn align_overlay_blocks_merges_on_mismatch() {
         let blocks = vec![
-            OcrTextBlock { text: "hello".into(), x: 10.0, y: 10.0, width: 40.0, height: 12.0 },
-            OcrTextBlock { text: "world".into(), x: 10.0, y: 30.0, width: 60.0, height: 12.0 },
+            OcrTextBlock {
+                text: "hello".into(),
+                x: 10.0,
+                y: 10.0,
+                width: 40.0,
+                height: 12.0,
+            },
+            OcrTextBlock {
+                text: "world".into(),
+                x: 10.0,
+                y: 30.0,
+                width: 60.0,
+                height: 12.0,
+            },
         ];
         let overlays = align_overlay_blocks(&blocks, "你好世界");
         assert_eq!(overlays.len(), 1);
@@ -1043,12 +1148,23 @@ mod tests {
         assert_eq!(overlays[0].height, 32.0);
     }
 
-
     #[test]
     fn align_overlay_blocks_matches_line_count() {
         let blocks = vec![
-            OcrTextBlock { text: "hello".into(), x: 1.0, y: 2.0, width: 30.0, height: 10.0 },
-            OcrTextBlock { text: "world".into(), x: 1.0, y: 20.0, width: 30.0, height: 10.0 },
+            OcrTextBlock {
+                text: "hello".into(),
+                x: 1.0,
+                y: 2.0,
+                width: 30.0,
+                height: 10.0,
+            },
+            OcrTextBlock {
+                text: "world".into(),
+                x: 1.0,
+                y: 20.0,
+                width: 30.0,
+                height: 10.0,
+            },
         ];
         let overlays = align_overlay_blocks(&blocks, "你好\n世界");
         assert_eq!(overlays.len(), 2);

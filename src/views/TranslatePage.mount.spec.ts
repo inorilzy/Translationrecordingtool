@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { invoke } from '@tauri-apps/api/core'
 import { mount } from '@vue/test-utils'
 import { defineComponent, nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
@@ -7,6 +8,8 @@ import { createTestRouter, createTranslationRecord } from '../test-utils'
 import { useTranslationStore } from '../stores/translation'
 import { useSettingsStore } from '../stores/settings'
 import TranslatePage, { findPasteImageFile } from './TranslatePage.vue'
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 
 const TranslationCardStub = defineComponent({
   props: {
@@ -56,8 +59,8 @@ describe('TranslatePage mounted interactions', () => {
     vi.clearAllMocks()
     vi.spyOn(translationStore, 'translateText').mockResolvedValue(null)
     vi.spyOn(translationStore, 'translateFromClipboard').mockResolvedValue(null)
-    vi.spyOn(translationStore, 'translateScreenshot').mockResolvedValue(null)
-    vi.spyOn(translationStore, 'translateImage').mockResolvedValue(null)
+    vi.spyOn(translationStore, 'translateScreenshot')
+    vi.spyOn(translationStore, 'translateImage')
     settingsStore.globalShortcut = 'Ctrl+Q'
     settingsStore.screenshotShortcut = 'Ctrl+Shift+Q'
   })
@@ -133,18 +136,18 @@ describe('TranslatePage mounted interactions', () => {
 
   it('triggers screenshot OCR translation button', async () => {
     const translated = createTranslationRecord({ source_text: 'ocr text' })
-    vi.mocked(translationStore.translateScreenshot).mockResolvedValueOnce(translated)
+    vi.mocked(invoke).mockResolvedValueOnce({ requestId: 1, imageBase64: 'frame' }).mockResolvedValueOnce({ record: translated })
     const wrapper = await mountPage()
 
     await wrapper.get('.screenshot-btn').trigger('click')
 
     expect(translationStore.translateScreenshot).toHaveBeenCalledTimes(1)
-    expect(translationStore.manualInputText).toBe('ocr text')
+    await vi.waitFor(() => expect(translationStore.manualInputText).toBe('ocr text'))
   })
 
   it('pastes an image into the OCR translation workflow', async () => {
     const translated = createTranslationRecord({ source_text: 'pasted ocr' })
-    vi.mocked(translationStore.translateImage).mockResolvedValueOnce(translated)
+    vi.mocked(invoke).mockResolvedValueOnce(2).mockResolvedValueOnce({ record: translated })
     const wrapper = await mountPage()
     const imageFile = new File(['fake-image'], 'clip.png', { type: 'image/png' })
 

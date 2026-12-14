@@ -32,12 +32,11 @@ const eventMocks = vi.hoisted(() => {
 })
 
 const coreMocks = vi.hoisted(() => ({
-  invoke: vi.fn(),
+  invoke: vi.fn().mockResolvedValue({ theme: 'light' }),
 }))
 
 const settingsMocks = vi.hoisted(() => ({
   applyTheme: vi.fn(),
-  getSettingsSnapshot: vi.fn().mockResolvedValue({ theme: 'light' }),
 }))
 
 vi.mock('@tauri-apps/api/webviewWindow', () => ({
@@ -60,7 +59,6 @@ vi.mock('@tauri-apps/api/core', () => ({
 vi.mock('../lib/settings', () => ({
   applyTheme: settingsMocks.applyTheme,
   defaultSettings: { theme: 'light' },
-  getSettingsSnapshot: settingsMocks.getSettingsSnapshot,
 }))
 
 import PopupWindow from './PopupWindow.vue'
@@ -152,6 +150,19 @@ describe('PopupWindow runtime contract', () => {
     }
   })
 
+  it('requests only the theme and ignores late results from an older popup', async () => {
+    const wrapper = await mountPopup()
+    expect(coreMocks.invoke).toHaveBeenCalledWith('get_theme')
+    expect(coreMocks.invoke).not.toHaveBeenCalledWith('get_settings')
+    await emitPopupEvent('translation-started', { requestId: 4, message: '第四次翻译' })
+    await emitPopupEvent('translation-result', { ...translationRecord(), requestId: 3 })
+    await emitPopupEvent('translation-failed', { requestId: 3, message: '上一次失败' })
+    expect(wrapper.text()).toContain('第四次翻译')
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    expect(coreMocks.invoke).toHaveBeenCalledWith('dismiss_popup', { requestId: 4 })
+    wrapper.unmount()
+  })
+
   it('renders a terminal error when popup-ready signaling fails', async () => {
     windowMocks.emit.mockRejectedValueOnce(new Error('IPC unavailable'))
 
@@ -238,6 +249,6 @@ describe('PopupWindow runtime contract', () => {
 
     await wrapper.find('.main-entry-btn').trigger('click')
     expect(coreMocks.invoke).toHaveBeenCalledWith('open_main_translate_window')
-    expect(windowMocks.hide).toHaveBeenCalledTimes(1)
+    expect(coreMocks.invoke).toHaveBeenCalledWith('dismiss_popup', { requestId: 0 })
   })
 })

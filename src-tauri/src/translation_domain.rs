@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TranslationContent {
+    pub source_lang: Option<String>,
     pub translated_text: String,
     pub phonetic: Option<String>,
     pub us_phonetic: Option<String>,
@@ -15,6 +16,7 @@ pub struct TranslationContent {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TranslationConfig {
+    pub suppress_supplement: bool,
     pub provider: String,
     pub youdao_app_key: String,
     pub youdao_app_secret: String,
@@ -55,7 +57,14 @@ impl TranslationResult {
             explains: some_if_not_empty(content.explains),
             examples: some_if_not_empty(content.examples),
             synonyms: some_if_not_empty(content.synonyms),
-            source_lang: "en".to_string(),
+            source_lang: content
+                .source_lang
+                .filter(|lang| {
+                    !lang.is_empty()
+                        && lang.len() <= 32
+                        && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+                .unwrap_or_else(|| "auto".to_owned()),
             target_lang: "zh".to_string(),
             word_type: content.word_type,
         }

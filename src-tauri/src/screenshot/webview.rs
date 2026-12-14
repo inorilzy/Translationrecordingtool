@@ -3,7 +3,6 @@
 
 use std::{
     sync::mpsc,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -26,7 +25,6 @@ use super::{
 const SELECTION_WINDOW_LABEL: &str = "screenshot-selection";
 const SELECTION_TIMEOUT: Duration = Duration::from_secs(60);
 const SELECTION_READY_TIMEOUT: Duration = Duration::from_secs(5);
-const OVERLAY_HIDE_DELAY: Duration = Duration::from_millis(120);
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", content = "area", rename_all = "camelCase")]
@@ -96,21 +94,26 @@ pub fn select_and_capture_with_area(app: tauri::AppHandle) -> Result<CaptureResu
     #[cfg(target_os = "macos")]
     ensure_screen_capture_permission()?;
 
-    let area = match wait_for_selection(&app) {
-        Ok(area) => area,
-        Err(error) => return Err(error),
-    };
-
-    thread::sleep(OVERLAY_HIDE_DELAY);
-    let image_base64 = super::capture_area_as_png_data_url(area)?;
+    let (bounds, payload, frames) = capture_desktop()?;
+    store_selection_payload(payload)?;
+    let result = wait_for_selection(&app, bounds);
+    // Covers early errors (window creation, positioning, readiness) as well as ESC/timeouts.
+    clear_selection_payload();
+    if let Some(window) = app.get_webview_window(SELECTION_WINDOW_LABEL) {
+        let _ = window.hide();
+        let _ = window.emit("screenshot-selection-clear", ());
+    }
+    let area = result?;
+    let cropped = crop_desktop(&frames, area)?;
+    let image_base64 = super::encode_png_data_url(&cropped)?;
     Ok(CaptureResult { image_base64, area })
 }
 
-fn wait_for_selection(app: &tauri::AppHandle) -> Result<CaptureArea, String> {
-    let selection_payload = create_selection_start_payload()?;
-    store_selection_payload(selection_payload)?;
-
-    let selection_window = ensure_selection_window(app)?;
+fn wait_for_selection(
+    app: &tauri::AppHandle,
+    bounds: VirtualDesktopBounds,
+) -> Result<CaptureArea, String> {
+    let selection_window = ensure_selection_window(app, bounds)?;
     let window = selection_window.window;
     let ready_result = if selection_window.is_new {
         wait_for_selection_window_ready(&window)
@@ -119,8 +122,6 @@ fn wait_for_selection(app: &tauri::AppHandle) -> Result<CaptureArea, String> {
     };
 
     if let Err(error) = ready_result {
-        let _ = window.hide();
-        clear_selection_payload();
         return Err(error);
     }
 
@@ -147,8 +148,6 @@ fn wait_for_selection(app: &tauri::AppHandle) -> Result<CaptureArea, String> {
     if let Err(error) = window.show().and_then(|_| window.set_focus()) {
         window.unlisten(completed_listener);
         window.unlisten(cancelled_listener);
-        let _ = window.hide();
-        clear_selection_payload();
         return Err(error.to_string());
     }
 
@@ -174,15 +173,14 @@ fn wait_for_selection(app: &tauri::AppHandle) -> Result<CaptureArea, String> {
 
     window.unlisten(completed_listener);
     window.unlisten(cancelled_listener);
-    let _ = window.hide();
-    clear_selection_payload();
 
     result
 }
 
-fn ensure_selection_window(app: &tauri::AppHandle) -> Result<SelectionWindow, String> {
-    let bounds = virtual_desktop_bounds()?;
-
+fn ensure_selection_window(
+    app: &tauri::AppHandle,
+    bounds: VirtualDesktopBounds,
+) -> Result<SelectionWindow, String> {
     if let Some(window) = app.get_webview_window(SELECTION_WINDOW_LABEL) {
         position_selection_window(&window, bounds)?;
         return Ok(SelectionWindow {
@@ -302,11 +300,6 @@ fn clear_selection_payload() {
     }
 }
 
-fn virtual_desktop_bounds() -> Result<VirtualDesktopBounds, String> {
-    let screens = Screen::all().map_err(|e| format!("无法获取屏幕信息: {}", e))?;
-    virtual_desktop_bounds_from_screens(&screens)
-}
-
 fn virtual_desktop_bounds_from_screens(screens: &[Screen]) -> Result<VirtualDesktopBounds, String> {
     let bounds = screens
         .iter()
@@ -342,39 +335,138 @@ fn virtual_desktop_bounds_from_screens(screens: &[Screen]) -> Result<VirtualDesk
     })
 }
 
-fn create_selection_start_payload() -> Result<SelectionStartPayload, String> {
+struct Frame {
+    bounds: VirtualDesktopBounds,
+    pixels: DynamicImage,
+}
+
+fn capture_desktop() -> Result<(VirtualDesktopBounds, SelectionStartPayload, Vec<Frame>), String> {
     let screens = Screen::all().map_err(|e| format!("无法获取屏幕信息: {}", e))?;
     let bounds = virtual_desktop_bounds_from_screens(&screens)?;
-
-    let previews = screens
-        .iter()
-        .map(capture_screen_preview)
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(SelectionStartPayload {
+    let mut previews = Vec::new();
+    let mut frames = Vec::new();
+    for screen in screens {
+        let info = screen.display_info;
+        let pixels = DynamicImage::ImageRgba8(
+            screen
+                .capture()
+                .map_err(|e| format!("截取屏幕预览失败: {}", e))?,
+        );
+        previews.push(SelectionScreenPreview {
+            x: info.x,
+            y: info.y,
+            width: info.width,
+            height: info.height,
+            image: encode_jpeg_data_url(&pixels, 78)?,
+        });
+        frames.push(Frame {
+            bounds: VirtualDesktopBounds {
+                x: info.x,
+                y: info.y,
+                width: info.width,
+                height: info.height,
+            },
+            pixels,
+        });
+    }
+    let payload = SelectionStartPayload {
         x: bounds.x,
         y: bounds.y,
         width: bounds.width,
         height: bounds.height,
         screens: previews,
-    })
+    };
+    Ok((bounds, payload, frames))
 }
 
-fn capture_screen_preview(screen: &Screen) -> Result<SelectionScreenPreview, String> {
-    let info = screen.display_info;
-    let image = screen
-        .capture()
-        .map_err(|e| format!("截取屏幕预览失败: {}", e))?;
-    let image = DynamicImage::ImageRgba8(image);
-    let image = encode_jpeg_data_url(&image, 78)?;
+// The WebView selects in desktop coordinates, but the captured frames can have
+// different Retina scales. Stitch the selected intersections at the highest DPI
+// in the selection. Never sample the live desktop a second time.
+fn crop_desktop(frames: &[Frame], area: CaptureArea) -> Result<DynamicImage, String> {
+    use screenshots::image::imageops::{replace, FilterType};
+    let area = normalize_area(area)?;
+    let mut parts = Vec::new();
+    let mut scale = 1.0_f64;
+    for frame in frames {
+        let b = frame.bounds;
+        let x = f64::from(b.x);
+        let y = f64::from(b.y);
+        let left = area.x.max(x);
+        let top = area.y.max(y);
+        let right = (area.x + area.width).min(x + f64::from(b.width));
+        let bottom = (area.y + area.height).min(y + f64::from(b.height));
+        if left >= right || top >= bottom {
+            continue;
+        }
+        let sx = f64::from(frame.pixels.width()) / f64::from(b.width);
+        let sy = f64::from(frame.pixels.height()) / f64::from(b.height);
+        scale = scale.max(sx).max(sy);
+        parts.push((frame, left, top, right, bottom, sx, sy));
+    }
+    if parts.is_empty() {
+        return Err("选区不在屏幕内，请重新框选".into());
+    }
+    let width = (area.width * scale).round() as u32;
+    let height = (area.height * scale).round() as u32;
+    if u64::from(width) * u64::from(height) > 64_000_000 {
+        return Err("截图区域过大，请缩小选区".into());
+    }
+    let mut result = DynamicImage::new_rgba8(width, height);
+    for (frame, left, top, right, bottom, sx, sy) in parts {
+        let x = f64::from(frame.bounds.x);
+        let y = f64::from(frame.bounds.y);
+        let px = ((left - x) * sx).round() as u32;
+        let py = ((top - y) * sy).round() as u32;
+        let w = ((right - x) * sx).round() as u32 - px;
+        let h = ((bottom - y) * sy).round() as u32 - py;
+        let dx = ((left - area.x) * scale).round() as u32;
+        let dy = ((top - area.y) * scale).round() as u32;
+        let dw = ((right - area.x) * scale).round() as u32 - dx;
+        let dh = ((bottom - area.y) * scale).round() as u32 - dy;
+        if w == 0 || h == 0 || dw == 0 || dh == 0 {
+            continue;
+        }
+        let mut part = frame.pixels.crop_imm(px, py, w, h);
+        if (w, h) != (dw, dh) {
+            part = part.resize_exact(dw, dh, FilterType::Triangle);
+        }
+        replace(&mut result, &part, dx.into(), dy.into());
+    }
+    Ok(result)
+}
 
-    Ok(SelectionScreenPreview {
-        x: info.x,
-        y: info.y,
-        width: info.width,
-        height: info.height,
-        image,
-    })
+#[test]
+fn crop_uses_frozen_frames_on_both_sides_of_a_mixed_dpi_boundary() {
+    use screenshots::image::{GenericImageView, Rgba, RgbaImage};
+    let frame = |x, size, red| Frame {
+        bounds: VirtualDesktopBounds {
+            x,
+            y: 0,
+            width: 10,
+            height: 10,
+        },
+        pixels: DynamicImage::ImageRgba8(RgbaImage::from_pixel(size, size, Rgba([red, 1, 2, 255]))),
+    };
+    let area = CaptureArea {
+        x: -3.,
+        y: 1.,
+        width: 7.,
+        height: 4.,
+    };
+    let frames = [frame(-10, 10, 20), frame(0, 20, 100)];
+    let crop = crop_desktop(&frames, area).unwrap();
+    assert_eq!(crop.dimensions(), (14, 8));
+    assert_eq!(crop.get_pixel(5, 0).0[0], 20);
+    assert_eq!(crop.get_pixel(6, 0).0[0], 100);
+    assert!(crop_desktop(&frames, CaptureArea { x: 40., ..area }).is_err());
+    assert!(crop_desktop(
+        &frames,
+        CaptureArea {
+            width: f64::MAX,
+            ..area
+        }
+    )
+    .is_err());
 }
 
 fn encode_jpeg_data_url(image: &DynamicImage, quality: u8) -> Result<String, String> {

@@ -43,6 +43,7 @@ type ApiConfigPatch = Pick<
   | 'microsoftTranslatorKey'
   | 'microsoftTranslatorRegion'
   | 'googleApiKey'
+  | 'dictionarySupplementEnabled'
   | 'clipboardFallbackEnabled'
   | 'ocrEndpoint'
   | 'ocrEngine'
@@ -115,6 +116,7 @@ export const useSettingsStore = defineStore('settings', () => {
         microsoftTranslatorKey: patch.microsoftTranslatorKey,
         microsoftTranslatorRegion: patch.microsoftTranslatorRegion,
         googleApiKey: patch.googleApiKey,
+        dictionarySupplementEnabled: patch.dictionarySupplementEnabled,
         clipboardFallbackEnabled: patch.clipboardFallbackEnabled,
         ocrEndpoint: patch.ocrEndpoint,
         ocrEngine: patch.ocrEngine,
@@ -124,6 +126,10 @@ export const useSettingsStore = defineStore('settings', () => {
       settings.value = {
         ...settings.value,
         ...patch,
+        apiKey: patch.apiKey ? '••••••••' : '',
+        apiSecret: patch.apiSecret ? '••••••••' : '',
+        microsoftTranslatorKey: patch.microsoftTranslatorKey ? '••••••••' : '',
+        googleApiKey: patch.googleApiKey ? '••••••••' : '',
       }
     } catch (e) {
       error.value = `更新配置失败: ${e}`
@@ -131,21 +137,33 @@ export const useSettingsStore = defineStore('settings', () => {
     }
   }
 
-  async function updateGlobalShortcut(newShortcut: string) {
-    const oldShortcut = settings.value.globalShortcut
-    try {
-      await invoke('update_global_shortcut', {
-        oldShortcut,
-        newShortcut,
-      })
-      settings.value = {
-        ...settings.value,
-        globalShortcut: newShortcut,
+  // Both bindings share the same backend registration/persistence transaction.
+  // A rejection must not poison the queue or undo a later user selection.
+  let shortcutTail = Promise.resolve()
+  function queueBinding(key: 'globalShortcut' | 'screenshotShortcut', newShortcut: string) {
+    const screenshot = key === 'screenshotShortcut'
+    const run = shortcutTail.then(async () => {
+      try {
+        const shortcutWarning = await invoke<string>(
+          screenshot ? 'update_screenshot_shortcut' : 'update_global_shortcut',
+          { newShortcut },
+        )
+        settings.value = { ...settings.value, [key]: newShortcut, shortcutWarning }
+      } catch (e) {
+        error.value = (screenshot ? '更新截图快捷键失败: ' : '更新快捷键失败: ') + String(e)
+        throw e
       }
-    } catch (e) {
-      error.value = `更新快捷键失败: ${e}`
-      throw e
-    }
+    })
+    shortcutTail = run.catch(() => {})
+    return run
+  }
+
+  function updateGlobalShortcut(newShortcut: string) {
+    return queueBinding('globalShortcut', newShortcut)
+  }
+
+  function updateScreenshotShortcut(newShortcut: string) {
+    return queueBinding('screenshotShortcut', newShortcut)
   }
 
   async function updateTrayBehavior(enabled: boolean) {
@@ -185,23 +203,6 @@ export const useSettingsStore = defineStore('settings', () => {
       return await invoke<string>('check_ocr_service')
     } catch (e) {
       error.value = `OCR 服务检查失败: ${e}`
-      throw e
-    }
-  }
-
-  async function updateScreenshotShortcut(newShortcut: string) {
-    const oldShortcut = settings.value.screenshotShortcut
-    try {
-      await invoke('update_screenshot_shortcut', {
-        oldShortcut,
-        newShortcut,
-      })
-      settings.value = {
-        ...settings.value,
-        screenshotShortcut: newShortcut,
-      }
-    } catch (e) {
-      error.value = `更新截图快捷键失败: ${e}`
       throw e
     }
   }

@@ -6,10 +6,10 @@ use parking_lot::RwLock;
 use std::{fs, path::Path, sync::Arc};
 use tauri::Manager;
 
-use crate::settings::{
-    load_settings, save_settings, settings_file_exists, SettingsRecord, SETTINGS_FILE_NAME,
-};
-use tracing::warn;
+use crate::credentials::{self, NativeVault, Vault};
+use crate::settings::{load_settings, settings_file_exists, SettingsRecord, SETTINGS_FILE_NAME};
+
+pub struct SettingsBlocked;
 
 /// Serializes settings writers across candidate construction, file commit and
 /// in-memory publish. Without it, a slow writer could persist snapshot A after
@@ -45,6 +45,16 @@ pub fn is_active_popup_request(state: &Arc<RwLock<PopupRuntimeState>>, request_i
     state.read().active_request_id == request_id
 }
 
+/// Dismissal only invalidates the exact request the user saw.
+pub fn dismiss_popup_request(state: &Arc<RwLock<PopupRuntimeState>>, request_id: u64) -> bool {
+    let mut popup = state.write();
+    if popup.active_request_id != request_id {
+        return false;
+    }
+    popup.active_request_id += 1;
+    true
+}
+
 pub fn is_popup_ready(state: &Arc<RwLock<PopupRuntimeState>>) -> bool {
     state.read().ready
 }
@@ -72,13 +82,9 @@ pub fn is_active_screenshot_request(
 
 pub fn load_persisted_settings(app: &tauri::AppHandle) -> Result<(SettingsRecord, bool), String> {
     let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    if let Err(error) = migrate_legacy_settings_file(&config_dir) {
-        // A failed migration must not prevent the app from starting; the user
-        // can still re-enter credentials through the settings page.
-        warn!("迁移旧版设置文件失败: {}", error);
-    }
+    migrate_legacy_settings_file(&config_dir, &NativeVault)?;
     let has_persisted_settings = settings_file_exists(&config_dir);
-    load_settings(&config_dir).map(|settings| (settings, has_persisted_settings))
+    credentials::load(&config_dir, &NativeVault).map(|settings| (settings, has_persisted_settings))
 }
 
 pub fn save_persisted_settings(
@@ -86,17 +92,7 @@ pub fn save_persisted_settings(
     settings: &SettingsRecord,
 ) -> Result<(), String> {
     let _commit = SETTINGS_COMMIT_LOCK.lock();
-    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    save_settings(&config_dir, settings)
-}
-
-pub fn persist_managed_settings(
-    app: &tauri::AppHandle,
-    settings: &Arc<RwLock<SettingsRecord>>,
-) -> Result<(), String> {
-    let _commit = SETTINGS_COMMIT_LOCK.lock();
-    let snapshot = settings.read().clone();
-    save_persisted_settings_without_commit_lock(app, &snapshot)
+    save_persisted_settings_without_commit_lock(app, settings)
 }
 
 fn save_persisted_settings_without_commit_lock(
@@ -104,7 +100,10 @@ fn save_persisted_settings_without_commit_lock(
     settings: &SettingsRecord,
 ) -> Result<(), String> {
     let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    save_settings(&config_dir, settings)
+    if app.try_state::<SettingsBlocked>().is_some() {
+        return Err("设置读取失败，已阻止覆盖；请检查设置文件与系统凭据库后重启".into());
+    }
+    credentials::save(&config_dir, settings, &NativeVault)
 }
 
 // ─── Single-Field Update Helpers ─────────────────────────────────────────────
@@ -159,6 +158,7 @@ pub fn update_and_persist_api_config(
     microsoft_translator_key: String,
     microsoft_translator_region: String,
     google_api_key: String,
+    dictionary_supplement_enabled: bool,
     clipboard_fallback_enabled: bool,
     ocr_endpoint: String,
     ocr_engine: String,
@@ -166,12 +166,13 @@ pub fn update_and_persist_api_config(
     ocr_preload_on_startup: bool,
 ) -> Result<(), String> {
     update_and_persist(app, settings, |cfg| {
-        cfg.api_key = api_key;
-        cfg.api_secret = api_secret;
+        credentials::apply_input(&mut cfg.api_key, api_key);
+        credentials::apply_input(&mut cfg.api_secret, api_secret);
         cfg.translation_provider = translation_provider;
-        cfg.microsoft_translator_key = microsoft_translator_key;
+        credentials::apply_input(&mut cfg.microsoft_translator_key, microsoft_translator_key);
         cfg.microsoft_translator_region = microsoft_translator_region;
-        cfg.google_api_key = google_api_key;
+        credentials::apply_input(&mut cfg.google_api_key, google_api_key);
+        cfg.dictionary_supplement_enabled = dictionary_supplement_enabled;
         cfg.clipboard_fallback_enabled = clipboard_fallback_enabled;
         cfg.ocr_endpoint = ocr_endpoint;
         cfg.ocr_engine = ocr_engine;
@@ -261,7 +262,7 @@ pub fn migrate_legacy_app_data_dir(
 /// Carries the persisted settings (including provider credentials) across the
 /// historical bundle-identifier rename. The legacy folder is only read once:
 /// an existing current settings file always wins.
-pub fn migrate_legacy_settings_file(config_dir: &Path) -> Result<bool, String> {
+fn migrate_legacy_settings_file(config_dir: &Path, vault: &impl Vault) -> Result<bool, String> {
     let target_path = config_dir.join(SETTINGS_FILE_NAME);
     if target_path.exists() {
         return Ok(false);
@@ -277,16 +278,11 @@ pub fn migrate_legacy_settings_file(config_dir: &Path) -> Result<bool, String> {
         return Ok(false);
     }
 
-    fs::create_dir_all(config_dir)
-        .map_err(|e| format!("创建设置目录失败: {} ({})", config_dir.display(), e))?;
-    fs::copy(&legacy_path, &target_path).map_err(|e| {
-        format!(
-            "迁移旧版设置失败: {} -> {} ({})",
-            legacy_path.display(),
-            target_path.display(),
-            e
-        )
-    })?;
+    let previous = load_settings(&parent_dir.join(LEGACY_APP_DATA_DIR_NAME))?;
+    if previous.credential_id.is_some() {
+        return Err("旧版设置使用了未知凭据标识，已保留原文件".into());
+    }
+    credentials::save(config_dir, &previous, vault)?;
     Ok(true)
 }
 
@@ -299,6 +295,18 @@ mod app_state_tests {
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Barrier,
     };
+
+    #[test]
+    fn dismissal_cancels_late_results_without_cancelling_a_new_request() {
+        use super::*;
+        let popup = Arc::new(RwLock::new(PopupRuntimeState::default()));
+        let old = next_popup_request_id(&popup);
+        assert!(dismiss_popup_request(&popup, old));
+        assert!(!is_active_popup_request(&popup, old));
+        let current = next_popup_request_id(&popup);
+        assert!(!dismiss_popup_request(&popup, old));
+        assert!(is_active_popup_request(&popup, current));
+    }
 
     fn state(theme: &str) -> Arc<RwLock<SettingsRecord>> {
         Arc::new(RwLock::new(SettingsRecord {
@@ -408,6 +416,7 @@ mod app_state_tests {
     }
 
     use super::{migrate_legacy_app_data_dir, migrate_legacy_settings_file};
+    use crate::credentials::{self, MemoryVault};
     use crate::settings::{load_settings_record, save_settings_record};
     use std::{
         fs,
@@ -503,13 +512,14 @@ mod app_state_tests {
         };
         save_settings_record(&legacy_dir, &legacy_settings).unwrap();
 
-        assert!(migrate_legacy_settings_file(&current_dir).unwrap());
+        let vault = MemoryVault::default();
+        assert!(migrate_legacy_settings_file(&current_dir, &vault).unwrap());
         assert_eq!(
-            load_settings_record(&current_dir).unwrap(),
+            credentials::load(&current_dir, &vault).unwrap(),
             legacy_settings
         );
         // Migration is idempotent and leaves the legacy file untouched.
-        assert!(!migrate_legacy_settings_file(&current_dir).unwrap());
+        assert!(!migrate_legacy_settings_file(&current_dir, &MemoryVault::default()).unwrap());
         assert!(legacy_dir.join("settings.json").is_file());
     }
 
@@ -532,8 +542,11 @@ mod app_state_tests {
         save_settings_record(&current_dir, &current_settings).unwrap();
         save_settings_record(&legacy_dir, &legacy_settings).unwrap();
 
-        assert!(!migrate_legacy_settings_file(&current_dir).unwrap());
-        assert_eq!(load_settings_record(&current_dir).unwrap(), current_settings);
+        assert!(!migrate_legacy_settings_file(&current_dir, &MemoryVault::default()).unwrap());
+        assert_eq!(
+            load_settings_record(&current_dir).unwrap(),
+            current_settings
+        );
     }
 
     #[test]
@@ -541,7 +554,7 @@ mod app_state_tests {
         let temp_dir = TempDirGuard::new("translation-tool-migrate-settings-none");
         let current_dir = temp_dir.path().join("com.zhiyu-liu.translation-tool");
 
-        assert!(!migrate_legacy_settings_file(&current_dir).unwrap());
+        assert!(!migrate_legacy_settings_file(&current_dir, &MemoryVault::default()).unwrap());
         assert!(!current_dir.join("settings.json").exists());
     }
 }

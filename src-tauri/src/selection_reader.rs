@@ -148,8 +148,9 @@ mod platform {
             attribute: CFStringRef,
             value: CFTypeRef,
         ) -> AXError;
-        fn AXIsProcessTrustedWithOptions(options: core_foundation::dictionary::CFDictionaryRef)
-            -> bool;
+        fn AXIsProcessTrustedWithOptions(
+            options: core_foundation::dictionary::CFDictionaryRef,
+        ) -> bool;
     }
 
     const MAX_TEXT_ATTRIBUTE_ANCESTOR_DEPTH: usize = 12;
@@ -161,16 +162,14 @@ mod platform {
     fn ensure_accessibility_permission() -> Result<(), String> {
         let prompt_key = CFString::new("AXTrustedCheckOptionPrompt");
         let prompt_value = CFBoolean::true_value();
-        let options = CFDictionary::from_CFType_pairs(&[(
-            prompt_key.as_CFType(),
-            prompt_value.as_CFType(),
-        )]);
+        let options =
+            CFDictionary::from_CFType_pairs(&[(prompt_key.as_CFType(), prompt_value.as_CFType())]);
 
         let trusted = unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) };
         if trusted {
             Ok(())
         } else {
-            Err("未获得辅助功能权限。请在“系统设置 → 隐私与安全性 → 辅助功能”中勾选 translation-tool 后重试".to_string())
+            Err(crate::shortcut_handler::ACCESSIBILITY_HINT.to_string())
         }
     }
 

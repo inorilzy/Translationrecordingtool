@@ -1,6 +1,7 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 mod app_state;
 mod clipboard;
+mod credentials;
 mod database;
 mod http_client;
 pub mod local_dictionary;
@@ -14,6 +15,7 @@ mod screenshot;
 mod selection_fallback;
 mod selection_reader;
 mod settings;
+mod shortcut_bindings;
 mod shortcut_handler;
 mod translation_domain;
 mod translation_flow;
@@ -22,9 +24,9 @@ mod translator;
 
 use app_state::{
     is_active_screenshot_request, load_persisted_settings, migrate_legacy_app_data,
-    next_screenshot_request_id, persist_managed_settings, save_persisted_settings,
-    update_and_persist_api_config, update_and_persist_global_shortcuts, update_and_persist_theme,
-    update_and_persist_tray_behavior, PopupRuntimeState, ScreenshotRuntimeState,
+    next_screenshot_request_id, save_persisted_settings, update_and_persist_api_config,
+    update_and_persist_theme, update_and_persist_tray_behavior, PopupRuntimeState,
+    ScreenshotRuntimeState,
 };
 use database::{
     get_translation_by_id_in_connection, load_favorites_in_connection, load_history_in_connection,
@@ -32,10 +34,7 @@ use database::{
 };
 use ocr_contracts::{OcrRuntimeConfig, OcrServiceStatus};
 use parking_lot::RwLock;
-use settings::{
-    PersistedSettings, SettingsRecord, DEFAULT_GLOBAL_SHORTCUT, DEFAULT_OCR_MODEL_PROFILE,
-    DEFAULT_SCREENSHOT_SHORTCUT,
-};
+use settings::{PersistedSettings, SettingsRecord, DEFAULT_OCR_MODEL_PROFILE};
 use std::sync::Arc;
 use tauri::{
     menu::{Menu, MenuItem},
@@ -43,7 +42,7 @@ use tauri::{
     Emitter, Manager,
 };
 use tracing::{error, info, warn};
-use translation_workflow::{ImageOverlayTranslation, AppTranslationWorkflow, WorkflowStage};
+use translation_workflow::{AppTranslationWorkflow, ImageOverlayTranslation, WorkflowStage};
 
 // ─── Tauri Commands ─────────────────────────────────────────────────────────
 
@@ -63,6 +62,7 @@ struct OcrSourceTextPayload {
 
 #[tauri::command]
 fn update_api_config(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     state: tauri::State<Arc<RwLock<SettingsRecord>>>,
     api_key: String,
@@ -71,12 +71,25 @@ fn update_api_config(
     microsoft_translator_key: String,
     microsoft_translator_region: String,
     google_api_key: String,
+    dictionary_supplement_enabled: bool,
     clipboard_fallback_enabled: bool,
     ocr_endpoint: String,
     mut ocr_engine: String,
     mut ocr_model_profile: String,
     ocr_preload_on_startup: bool,
 ) -> Result<(), String> {
+    main_only(&window)?;
+    if [
+        &api_key,
+        &api_secret,
+        &google_api_key,
+        &microsoft_translator_key,
+    ]
+    .iter()
+    .any(|v| v.contains('•') && v.as_str() != credentials::UNCHANGED)
+    {
+        return Err("请先全选旧密钥，再输入完整的新密钥".into());
+    }
     normalize_configured_ocr_runtime(&mut ocr_engine, &mut ocr_model_profile)?;
 
     update_and_persist_api_config(
@@ -88,6 +101,7 @@ fn update_api_config(
         microsoft_translator_key,
         microsoft_translator_region,
         google_api_key,
+        dictionary_supplement_enabled,
         clipboard_fallback_enabled,
         ocr_endpoint,
         ocr_engine,
@@ -135,191 +149,103 @@ fn adapt_new_install_ocr_settings(
 
 #[tauri::command]
 fn update_global_shortcut(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
-    old_shortcut: String,
     new_shortcut: String,
-) -> Result<(), String> {
-    use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
-
-    let config = app.state::<Arc<RwLock<SettingsRecord>>>();
-    let screenshot_shortcut = config.read().screenshot_shortcut.clone();
-    if new_shortcut == screenshot_shortcut {
-        return Err("两个快捷键不能相同".to_string());
-    }
-
-    let previous_shortcut = if old_shortcut.trim().is_empty() {
-        config.read().global_shortcut.clone()
-    } else {
-        old_shortcut
-    };
-
-    if let Ok(old) = previous_shortcut.parse::<Shortcut>() {
-        let _ = app.global_shortcut().unregister(old);
-    }
-
-    let popup_state = app.state::<Arc<RwLock<PopupRuntimeState>>>();
-    let popup_state_clone = popup_state.inner().clone();
-
-    if let Err(error) =
-        shortcut_handler::register_shortcut_handler(&app, &new_shortcut, popup_state_clone.clone())
-    {
-        return restore_global_shortcut(
-            &app,
-            &previous_shortcut,
-            popup_state_clone,
-            format!("注册新快捷键失败: {}", error),
-        );
-    }
-
-    {
-        let mut config_state = config.write();
-        config_state.global_shortcut = new_shortcut.clone();
-    }
-
-    if let Err(error) = persist_managed_settings(&app, config.inner()) {
-        if let Ok(new) = new_shortcut.parse::<Shortcut>() {
-            let _ = app.global_shortcut().unregister(new);
-        }
-        {
-            let mut config_state = config.write();
-            config_state.global_shortcut = previous_shortcut.clone();
-        }
-        return restore_global_shortcut(
-            &app,
-            &previous_shortcut,
-            popup_state_clone,
-            format!("保存快捷键失败: {}", error),
-        );
-    }
-
-    Ok(())
+) -> Result<String, String> {
+    main_only(&window)?;
+    shortcut_bindings::change(&app, shortcut_bindings::Kind::Selection, new_shortcut)
 }
 
 #[tauri::command]
 fn update_screenshot_shortcut(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
-    old_shortcut: String,
     new_shortcut: String,
+) -> Result<String, String> {
+    main_only(&window)?;
+    shortcut_bindings::change(&app, shortcut_bindings::Kind::Screenshot, new_shortcut)
+}
+
+#[tauri::command]
+fn dismiss_popup(
+    window: tauri::WebviewWindow,
+    state: tauri::State<Arc<RwLock<PopupRuntimeState>>>,
+    request_id: u64,
 ) -> Result<(), String> {
-    use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
-
-    let config = app.state::<Arc<RwLock<SettingsRecord>>>();
-    let global_shortcut = config.read().global_shortcut.clone();
-    if new_shortcut == global_shortcut {
-        return Err("两个快捷键不能相同".to_string());
+    if window.label() != "popup" {
+        return Err("仅弹窗可以关闭自身".into());
     }
-
-    let previous_shortcut = if old_shortcut.trim().is_empty() {
-        config.read().screenshot_shortcut.clone()
-    } else {
-        old_shortcut
-    };
-
-    if let Ok(old) = previous_shortcut.parse::<Shortcut>() {
-        let _ = app.global_shortcut().unregister(old);
+    if app_state::dismiss_popup_request(state.inner(), request_id) {
+        window.hide().map_err(|e| e.to_string())?;
     }
-
-    let popup_state = app.state::<Arc<RwLock<PopupRuntimeState>>>();
-    let popup_state_clone = popup_state.inner().clone();
-
-    if let Err(error) = shortcut_handler::register_screenshot_shortcut_handler(
-        &app,
-        &new_shortcut,
-        popup_state_clone.clone(),
-    ) {
-        return restore_screenshot_shortcut(
-            &app,
-            &previous_shortcut,
-            popup_state_clone,
-            format!("注册新截图快捷键失败: {}", error),
-        );
-    }
-
-    {
-        let mut config_state = config.write();
-        config_state.screenshot_shortcut = new_shortcut.clone();
-    }
-
-    if let Err(error) = persist_managed_settings(&app, config.inner()) {
-        if let Ok(new) = new_shortcut.parse::<Shortcut>() {
-            let _ = app.global_shortcut().unregister(new);
-        }
-        {
-            let mut config_state = config.write();
-            config_state.screenshot_shortcut = previous_shortcut.clone();
-        }
-        return restore_screenshot_shortcut(
-            &app,
-            &previous_shortcut,
-            popup_state_clone,
-            format!("保存截图快捷键失败: {}", error),
-        );
-    }
-
     Ok(())
-}
-
-fn restore_global_shortcut(
-    app: &tauri::AppHandle,
-    previous_shortcut: &str,
-    popup_state: Arc<RwLock<PopupRuntimeState>>,
-    original_error: String,
-) -> Result<(), String> {
-    match shortcut_handler::register_shortcut_handler(app, previous_shortcut, popup_state) {
-        Ok(()) => Err(format!(
-            "{}，已恢复旧快捷键 {}",
-            original_error, previous_shortcut
-        )),
-        Err(restore_error) => Err(format!(
-            "{}，且恢复旧快捷键 {} 失败: {}",
-            original_error, previous_shortcut, restore_error
-        )),
-    }
-}
-
-fn restore_screenshot_shortcut(
-    app: &tauri::AppHandle,
-    previous_shortcut: &str,
-    popup_state: Arc<RwLock<PopupRuntimeState>>,
-    original_error: String,
-) -> Result<(), String> {
-    match shortcut_handler::register_screenshot_shortcut_handler(
-        app,
-        previous_shortcut,
-        popup_state,
-    ) {
-        Ok(()) => Err(format!(
-            "{}，已恢复旧截图快捷键 {}",
-            original_error, previous_shortcut
-        )),
-        Err(restore_error) => Err(format!(
-            "{}，且恢复旧截图快捷键 {} 失败: {}",
-            original_error, previous_shortcut, restore_error
-        )),
-    }
 }
 
 #[tauri::command]
 fn update_tray_behavior(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     state: tauri::State<Arc<RwLock<SettingsRecord>>>,
     enabled: bool,
 ) -> Result<(), String> {
+    main_only(&window)?;
     update_and_persist_tray_behavior(&app, state.inner(), enabled)
 }
 
 #[tauri::command]
 fn update_theme(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     state: tauri::State<Arc<RwLock<SettingsRecord>>>,
     theme: String,
 ) -> Result<(), String> {
+    main_only(&window)?;
     update_and_persist_theme(&app, state.inner(), theme)
 }
 
+fn main_only(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("仅限主窗口访问设置".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
-fn get_settings(state: tauri::State<Arc<RwLock<SettingsRecord>>>) -> PersistedSettings {
-    state.read().clone()
+fn get_theme(state: tauri::State<Arc<RwLock<SettingsRecord>>>) -> serde_json::Value {
+    serde_json::json!({ "theme": state.read().theme })
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsView {
+    #[serde(flatten)]
+    masked: PersistedSettings,
+    shortcut_warning: &'static str,
+    settings_warning: &'static str,
+}
+
+#[tauri::command]
+fn get_settings(
+    window: tauri::WebviewWindow,
+    state: tauri::State<Arc<RwLock<SettingsRecord>>>,
+    bindings: tauri::State<parking_lot::Mutex<shortcut_bindings::Bindings>>,
+) -> Result<SettingsView, String> {
+    main_only(&window)?;
+    let shortcut_warning = bindings
+        .try_lock()
+        .map(|bindings| bindings.warning())
+        .unwrap_or("正在更新快捷键");
+    let settings_warning = if window.try_state::<app_state::SettingsBlocked>().is_some() {
+        "设置或系统凭据库读取失败，已阻止覆盖。请检查文件和系统凭据库后重启。"
+    } else {
+        ""
+    };
+    Ok(SettingsView {
+        masked: credentials::masked(state.read().clone()),
+        shortcut_warning,
+        settings_warning,
+    })
 }
 
 #[tauri::command]
@@ -333,6 +259,7 @@ async fn translate_from_clipboard(
     }
 
     workflow
+        .for_main()
         .translate_text(text.trim(), &mut |_| {}, &|| false)
         .await
 }
@@ -342,7 +269,10 @@ async fn translate_text(
     workflow: tauri::State<'_, AppTranslationWorkflow>,
     text: String,
 ) -> Result<TranslationRecord, String> {
-    workflow.translate_text(&text, &mut |_| {}, &|| false).await
+    workflow
+        .for_main()
+        .translate_text(&text, &mut |_| {}, &|| false)
+        .await
 }
 
 #[tauri::command]
@@ -371,10 +301,10 @@ async fn translate_image(
     let is_cancelled = || !is_active_screenshot_request(state, request_id);
 
     workflow
+        .for_main()
         .translate_image(&image_base64, &mut report, &is_cancelled)
         .await
 }
-
 
 #[tauri::command]
 async fn translate_image_overlay(
@@ -402,6 +332,7 @@ async fn translate_image_overlay(
     let is_cancelled = || !is_active_screenshot_request(state, request_id);
 
     workflow
+        .for_main()
         .translate_image_overlay(&image_base64, &mut report, &is_cancelled)
         .await
 }
@@ -462,8 +393,12 @@ async fn select_screenshot_area(
     app: tauri::AppHandle,
     screenshot_state: tauri::State<'_, Arc<RwLock<ScreenshotRuntimeState>>>,
 ) -> Result<ScreenshotSelectionResult, String> {
-    let request_id = next_screenshot_request_id(screenshot_state.inner());
-    let image_base64 = screenshot::select_and_capture(app).await?;
+    let (session, request_id) = screenshot::SelectionSessionGuard::start(|| {
+        next_screenshot_request_id(screenshot_state.inner())
+    })?;
+    let image_base64 = screenshot::select_and_capture_with_area(app, session)
+        .await?
+        .image_base64;
     if !is_active_screenshot_request(screenshot_state.inner(), request_id) {
         return Err("翻译请求已取消".to_string());
     }
@@ -475,7 +410,12 @@ async fn select_screenshot_area(
 }
 
 #[tauri::command]
-fn get_screenshot_selection_payload() -> Result<screenshot::SelectionStartPayload, String> {
+fn get_screenshot_selection_payload(
+    window: tauri::WebviewWindow,
+) -> Result<screenshot::SelectionStartPayload, String> {
+    if window.label() != "screenshot-selection" {
+        return Err("仅截图窗口可以读取预览".into());
+    }
     screenshot::get_screenshot_selection_payload()
 }
 
@@ -565,7 +505,8 @@ pub fn run() {
                     Ok(loaded) => loaded,
                     Err(error) => {
                         warn!("加载持久化设置失败，使用默认值: {}", error);
-                        (PersistedSettings::default(), false)
+                        app.manage(app_state::SettingsBlocked);
+                        (PersistedSettings::default(), true)
                     }
                 };
 
@@ -595,7 +536,6 @@ pub fn run() {
 
             let screenshot_state = Arc::new(RwLock::new(ScreenshotRuntimeState::default()));
             app.manage(screenshot_state);
-
 
             // 数据迁移
             if let Err(error) = migrate_legacy_app_data(&app.handle().clone()) {
@@ -680,63 +620,7 @@ pub fn run() {
                 });
             }
 
-            // 注册快捷键
-            let desired_shortcut = config.read().global_shortcut.clone();
-            let desired_screenshot_shortcut = config.read().screenshot_shortcut.clone();
-
-            if let Err(error) = shortcut_handler::register_shortcut_handler(
-                &app.handle().clone(),
-                &desired_shortcut,
-                popup_state.clone(),
-            ) {
-                warn!("注册持久化快捷键失败，回退到默认快捷键: {}", error);
-                shortcut_handler::register_shortcut_handler(
-                    &app.handle().clone(),
-                    DEFAULT_GLOBAL_SHORTCUT,
-                    popup_state.clone(),
-                )
-                .map_err(|e| e.to_string())?;
-
-                {
-                    let mut config_state = config.write();
-                    config_state.global_shortcut = DEFAULT_GLOBAL_SHORTCUT.to_string();
-                }
-
-                if let Err(error) =
-                    persist_managed_settings(&app.handle().clone(), &config)
-                {
-                    warn!("持久化默认快捷键失败: {}", error);
-                }
-            }
-
-            if let Err(error) = shortcut_handler::register_screenshot_shortcut_handler(
-                &app.handle().clone(),
-                &desired_screenshot_shortcut,
-                popup_state.clone(),
-            ) {
-                warn!("注册持久化截图快捷键失败，回退到默认快捷键: {}", error);
-                if let Err(default_error) = shortcut_handler::register_screenshot_shortcut_handler(
-                    &app.handle().clone(),
-                    DEFAULT_SCREENSHOT_SHORTCUT,
-                    popup_state.clone(),
-                ) {
-                    warn!(
-                        "注册默认截图快捷键失败，已跳过截图快捷键: {}",
-                        default_error
-                    );
-                    return Ok(());
-                }
-
-                let global_shortcut = config.read().global_shortcut.clone();
-                if let Err(error) = update_and_persist_global_shortcuts(
-                    &app.handle().clone(),
-                    &config,
-                    global_shortcut,
-                    DEFAULT_SCREENSHOT_SHORTCUT.to_string(),
-                ) {
-                    warn!("持久化默认截图快捷键失败: {}", error);
-                }
-            }
+            shortcut_bindings::install(app.handle(), &config.read().clone());
 
             Ok(())
         })
@@ -759,9 +643,11 @@ pub fn run() {
             load_history,
             get_translation_by_id,
             get_settings,
+            get_theme,
             update_api_config,
             update_global_shortcut,
             update_screenshot_shortcut,
+            dismiss_popup,
             update_tray_behavior,
             update_theme,
             logger::get_log_files,
@@ -828,7 +714,16 @@ mod tests {
     #[test]
     fn update_path_migrates_every_legacy_profile_to_small() {
         // 工单 21：与 settings.rs 加载迁移表保持同一组输入。
-        for raw in ["", "  ", "tiny", "lite", "medium", "accurate", "MEDIUM", "unknown-profile"] {
+        for raw in [
+            "",
+            "  ",
+            "tiny",
+            "lite",
+            "medium",
+            "accurate",
+            "MEDIUM",
+            "unknown-profile",
+        ] {
             for raw_engine in ["", "native_onnx", "paddleocr", "bogus-engine"] {
                 let mut engine = raw_engine.to_string();
                 let mut profile = raw.to_string();

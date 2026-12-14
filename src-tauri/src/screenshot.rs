@@ -8,8 +8,6 @@ use std::{
 
 use base64::{engine::general_purpose, Engine as _};
 use screenshots::image::{DynamicImage, ImageOutputFormat};
-#[cfg(not(windows))]
-use screenshots::Screen;
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
@@ -21,14 +19,20 @@ pub(crate) static SELECTION_PAYLOAD: LazyLock<Mutex<Option<SelectionStartPayload
 // so a late Drop cannot release a session it no longer owns.
 static SELECTION_OWNER: AtomicU64 = AtomicU64::new(0);
 
-struct SelectionSessionGuard {
+pub(crate) struct SelectionSessionGuard {
     owner: u64,
     slot: &'static AtomicU64,
 }
 
 impl SelectionSessionGuard {
-    fn try_acquire() -> Result<Self, String> {
-        Self::acquire(&SELECTION_OWNER)
+    pub(crate) fn start(next: impl FnOnce() -> u64) -> Result<(Self, u64), String> {
+        Self::begin(&SELECTION_OWNER, next)
+    }
+
+    fn begin(owner: &'static AtomicU64, next: impl FnOnce() -> u64) -> Result<(Self, u64), String> {
+        // Busy callers must not supersede the active popup or main request.
+        let guard = Self::acquire(owner)?;
+        Ok((guard, next()))
     }
 
     // A live session is never released by elapsed time: the Windows native
@@ -100,22 +104,23 @@ pub fn get_screenshot_selection_payload() -> Result<SelectionStartPayload, Strin
     selection_payload_slot()
         .lock()
         .map_err(|_| "截图快照状态已损坏，请重试".to_string())?
-        .clone()
+        .take()
         .ok_or_else(|| "截图快照尚未准备好，请重试".to_string())
 }
 
-pub async fn select_and_capture(app: tauri::AppHandle) -> Result<String, String> {
-    Ok(select_and_capture_with_area(app).await?.image_base64)
-}
-
-pub async fn select_and_capture_with_area(app: tauri::AppHandle) -> Result<CaptureResult, String> {
-    tauri::async_runtime::spawn_blocking(move || select_and_capture_blocking(app))
-        .await
-        .map_err(|e| format!("截图任务执行失败: {}", e))?
+pub async fn select_and_capture_with_area(
+    app: tauri::AppHandle,
+    session: SelectionSessionGuard,
+) -> Result<CaptureResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _session = session;
+        select_and_capture_blocking(app)
+    })
+    .await
+    .map_err(|e| format!("截图任务执行失败: {}", e))?
 }
 
 fn select_and_capture_blocking(app: tauri::AppHandle) -> Result<CaptureResult, String> {
-    let _session = SelectionSessionGuard::try_acquire()?;
     let should_restore_main_window = should_restore_main_window_after_capture(&app);
 
     #[cfg(windows)]
@@ -133,7 +138,7 @@ fn select_and_capture_blocking(app: tauri::AppHandle) -> Result<CaptureResult, S
 #[cfg(windows)]
 fn select_and_capture_native_blocking() -> Result<CaptureResult, String> {
     let area = windows::select_area()?.ok_or_else(|| "已取消截图选择".to_string())?;
-    let image_base64 = capture_area_as_png_data_url(area)?;
+    let image_base64 = windows::capture_area_as_png_data_url(area)?;
     Ok(CaptureResult { image_base64, area })
 }
 
@@ -170,31 +175,6 @@ pub(crate) fn normalize_area(area: CaptureArea) -> Result<CaptureArea, String> {
     }
 
     Ok(area)
-}
-
-pub(crate) fn capture_area_as_png_data_url(area: CaptureArea) -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        return windows::capture_area_as_png_data_url(area);
-    }
-
-    #[cfg(not(windows))]
-    {
-        let x = area.x.round() as i32;
-        let y = area.y.round() as i32;
-        let width = area.width.round().max(MIN_SELECTION_SIZE) as u32;
-        let height = area.height.round().max(MIN_SELECTION_SIZE) as u32;
-
-        let screen =
-            Screen::from_point(x, y).map_err(|e| format!("无法定位截图所在屏幕: {}", e))?;
-        let relative_x = x - screen.display_info.x;
-        let relative_y = y - screen.display_info.y;
-        let image = screen
-            .capture_area(relative_x, relative_y, width, height)
-            .map_err(|e| format!("截取屏幕失败: {}", e))?;
-
-        encode_png_data_url(&DynamicImage::ImageRgba8(image))
-    }
 }
 
 pub(crate) fn encode_png_data_url(image: &DynamicImage) -> Result<String, String> {
@@ -255,6 +235,21 @@ mod tests {
             height: 80.0,
         })
         .is_err());
+    }
+
+    #[test]
+    fn duplicate_hotkey_does_not_advance_the_active_request() {
+        static OWNER: AtomicU64 = AtomicU64::new(0);
+        let requests = AtomicU64::new(0);
+        let next = || requests.fetch_add(1, Ordering::Relaxed) + 1;
+        let (session, id) = SelectionSessionGuard::begin(&OWNER, next).unwrap();
+        assert!(SelectionSessionGuard::begin(&OWNER, next).is_err());
+        assert_eq!(requests.load(Ordering::Relaxed), id);
+        drop(session);
+        assert_eq!(
+            SelectionSessionGuard::begin(&OWNER, next).unwrap().1,
+            id + 1
+        );
     }
 
     #[test]

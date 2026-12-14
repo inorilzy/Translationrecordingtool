@@ -35,12 +35,16 @@ pub const SETTINGS_FILE_NAME: &str = "settings.json";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SettingsRecord {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
     pub api_key: String,
     pub api_secret: String,
     pub translation_provider: String,
     pub microsoft_translator_key: String,
     pub microsoft_translator_region: String,
     pub google_api_key: String,
+    /// Online dictionary enrichment is a separate opt-in.
+    pub dictionary_supplement_enabled: bool,
     /// Opt-in: when UI Automation cannot read the selection, send Ctrl+C and
     /// translate the copied text. Off by default because it replaces the
     /// current clipboard contents and is not restored.
@@ -61,6 +65,8 @@ pub type PersistedSettings = SettingsRecord;
 impl Default for SettingsRecord {
     fn default() -> Self {
         Self {
+            dictionary_supplement_enabled: false,
+            credential_id: None,
             api_key: String::new(),
             api_secret: String::new(),
             translation_provider: "youdao".to_string(),
@@ -83,6 +89,7 @@ impl Default for SettingsRecord {
 impl SettingsRecord {
     pub fn translation_config(&self) -> TranslationConfig {
         TranslationConfig {
+            suppress_supplement: !self.dictionary_supplement_enabled,
             provider: self.translation_provider.clone(),
             youdao_app_key: self.api_key.clone(),
             youdao_app_secret: self.api_secret.clone(),
@@ -117,10 +124,12 @@ pub fn normalize_product_ocr_fields(ocr_engine: &mut String, ocr_model_profile: 
     }
 }
 
+#[cfg(test)]
 pub fn load_settings_record(config_dir: &Path) -> Result<SettingsRecord, String> {
     load_settings(config_dir)
 }
 
+#[cfg(test)]
 pub fn save_settings_record(config_dir: &Path, settings: &SettingsRecord) -> Result<(), String> {
     save_settings(config_dir, settings)
 }
@@ -203,12 +212,6 @@ where
     // else's file. Close our handle before cleanup, including on Windows.
     let temporary = SettingsTemporaryFile(temporary_path);
     let result = (|| -> io::Result<()> {
-        #[cfg(unix)]
-        match fs::metadata(&settings_path) {
-            Ok(metadata) => file.set_permissions(metadata.permissions())?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
         write(&mut file, &content)?;
         file.sync_all()
     })();
@@ -248,7 +251,10 @@ mod tests {
             let original = serde_json::from_str::<SettingsRecord>(content).unwrap_err();
             let expected = format!(
                 "解析设置文件失败: {} (category={}, line={}, column={})",
-                path.display(), category, original.line(), original.column()
+                path.display(),
+                category,
+                original.line(),
+                original.column()
             );
             let logs = crate::logger::capture_logs_for_test(|| {
                 let message = parse_settings_content(content, path).unwrap_err();
@@ -312,6 +318,7 @@ mod tests {
         assert_eq!(
             settings.translation_config(),
             TranslationConfig {
+                suppress_supplement: true,
                 provider: "microsoft".to_string(),
                 youdao_app_key: "youdao-key".to_string(),
                 youdao_app_secret: "youdao-secret".to_string(),
@@ -394,6 +401,8 @@ mod tests {
             screenshot_shortcut: "Ctrl+Shift+S".to_string(),
             enable_tray: false,
             theme: "github-dark".to_string(),
+            dictionary_supplement_enabled: false,
+            credential_id: None,
         };
 
         save_settings(temp_dir.path(), &settings).unwrap();
@@ -422,6 +431,8 @@ mod tests {
             screenshot_shortcut: String::new(),
             enable_tray: false,
             theme: String::new(),
+            dictionary_supplement_enabled: false,
+            credential_id: None,
         };
 
         save_settings(temp_dir.path(), &settings).unwrap();
@@ -553,7 +564,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn atomic_save_creates_private_file_and_preserves_existing_permissions() {
+    fn atomic_save_creates_private_file_and_fixes_legacy_permissions() {
         use std::os::unix::fs::PermissionsExt;
         let temp = TempDirGuard::new("settings-atomic-permissions");
         let path = settings_file_path(temp.path());
@@ -566,7 +577,7 @@ mod tests {
         save_settings(temp.path(), &SettingsRecord::default()).unwrap();
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o640
+            0o600
         );
     }
 
@@ -590,6 +601,8 @@ mod tests {
             screenshot_shortcut: "Ctrl+Shift+Q".to_string(),
             enable_tray: true,
             theme: "dark".to_string(),
+            dictionary_supplement_enabled: false,
+            credential_id: None,
         };
 
         let json = serde_json::to_string(&settings).unwrap();
@@ -671,8 +684,17 @@ mod tests {
 
     /// 工单 21 迁移表：旧/未知 profile 原始值。
     const LEGACY_PROFILE_CASES: &[&str] = &[
-        "", "  ", "small", " small ", "tiny", "lite", "medium", "accurate", "MEDIUM",
-        "large", "unknown-profile",
+        "",
+        "  ",
+        "small",
+        " small ",
+        "tiny",
+        "lite",
+        "medium",
+        "accurate",
+        "MEDIUM",
+        "large",
+        "unknown-profile",
     ];
 
     #[test]
@@ -688,7 +710,10 @@ mod tests {
             let settings = load_settings(temp_dir.path()).unwrap();
 
             assert_eq!(settings.ocr_model_profile, "small", "load profile {raw:?}");
-            assert_eq!(settings.ocr_engine, DEFAULT_OCR_ENGINE, "load profile {raw:?}");
+            assert_eq!(
+                settings.ocr_engine, DEFAULT_OCR_ENGINE,
+                "load profile {raw:?}"
+            );
         }
     }
 
@@ -708,7 +733,10 @@ mod tests {
                 let mut update_profile = raw.to_string();
                 normalize_product_ocr_fields(&mut update_engine, &mut update_profile);
 
-                assert_eq!(record.ocr_engine, update_engine, "engine {engine:?}/{raw:?}");
+                assert_eq!(
+                    record.ocr_engine, update_engine,
+                    "engine {engine:?}/{raw:?}"
+                );
                 assert_eq!(record.ocr_model_profile, update_profile, "profile {raw:?}");
                 assert_eq!(update_engine, "native_onnx");
                 assert_eq!(update_profile, "small");
@@ -719,7 +747,11 @@ mod tests {
     #[test]
     fn missing_profile_field_loads_as_small() {
         let temp_dir = TempDirGuard::new("translation-tool-settings-profile-missing");
-        fs::write(settings_file_path(temp_dir.path()), r#"{"ocrEngine":"native_onnx"}"#).unwrap();
+        fs::write(
+            settings_file_path(temp_dir.path()),
+            r#"{"ocrEngine":"native_onnx"}"#,
+        )
+        .unwrap();
 
         let settings = load_settings(temp_dir.path()).unwrap();
 

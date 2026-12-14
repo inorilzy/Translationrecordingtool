@@ -52,9 +52,18 @@ pub enum PopupAnchor {
     },
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PopupTranslationPayload {
+    request_id: u64,
+    #[serde(flatten)]
+    translation: crate::database::TranslationRecord,
+}
+
+#[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LoadingPopupPayload {
+    request_id: u64,
     message: String,
 }
 
@@ -358,6 +367,17 @@ pub fn build_popup_window(
             .build()
             .map_err(|e| e.to_string())?;
 
+    let native_popup = window.clone();
+    let native_state = popup_state.clone();
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let active = native_state.read().active_request_id;
+            if crate::app_state::dismiss_popup_request(&native_state, active) {
+                let _ = native_popup.hide();
+            }
+        }
+    });
     let popup_state_clone = popup_state.clone();
     window.listen("popup-ready", move |_event| {
         mark_popup_ready(&popup_state_clone, true);
@@ -393,27 +413,39 @@ where
     use crate::app_state::{is_active_popup_request, is_popup_ready};
 
     let window = ensure_popup_window(app, popup_state)?;
-    set_popup_position(&window, anchor)?;
-
-    if is_popup_ready(popup_state) {
-        action(&window);
-        return Ok(());
-    }
-
-    let popup_state_clone = popup_state.clone();
-    let window_clone = window.clone();
+    // Readiness can change between the first check and listener registration.
+    // A one-shot guard lets both paths schedule safely. Recheck on the UI
+    // thread, where dismiss_popup also invalidates the request before hiding.
+    let state = popup_state.clone();
+    let target = window.clone();
+    let invoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let action = Arc::new(action);
-    let deferred_action = action.clone();
-
-    window.once("popup-ready", move |_event| {
-        if !is_active_popup_request(&popup_state_clone, request_id) {
-            return;
+    let schedule = Arc::new(move || {
+        if invoked.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return Ok(());
         }
-
-        let _ = set_popup_position(&window_clone, anchor);
-        deferred_action(&window_clone);
+        let state = state.clone();
+        let target = target.clone();
+        let action = action.clone();
+        target
+            .clone()
+            .run_on_main_thread(move || {
+                if is_active_popup_request(&state, request_id) {
+                    let _ = set_popup_position(&target, anchor);
+                    action(&target);
+                }
+            })
+            .map_err(|e| e.to_string())
     });
-
+    if !is_popup_ready(popup_state) {
+        let deferred = schedule.clone();
+        window.once("popup-ready", move |_| {
+            let _ = deferred();
+        });
+    }
+    if is_popup_ready(popup_state) {
+        schedule()?;
+    }
     Ok(())
 }
 
@@ -442,6 +474,7 @@ pub fn show_loading_popup_with_message(
     }
 
     let payload = LoadingPopupPayload {
+        request_id,
         message: message.into(),
     };
 
@@ -466,6 +499,7 @@ pub fn show_popup_failure(
     }
 
     let payload = LoadingPopupPayload {
+        request_id,
         message: message.into(),
     };
 
@@ -492,7 +526,13 @@ pub fn show_popup_translation(
     }
 
     with_popup_ready(app, popup_state, request_id, anchor, move |window| {
-        let _ = window.emit(event_name, &translation);
+        let _ = window.emit(
+            event_name,
+            PopupTranslationPayload {
+                request_id,
+                translation: translation.clone(),
+            },
+        );
         if should_show {
             let _ = window.show();
         }

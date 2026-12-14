@@ -37,12 +37,14 @@ vi.hoisted(() => {
 // ─── Tauri API Mocks ────────────────────────────────────────────────────────
 
 const mocks = vi.hoisted(() => ({
+  invoke: vi.fn().mockResolvedValue(undefined),
   hide: vi.fn().mockResolvedValue(undefined),
   startDragging: vi.fn().mockResolvedValue(undefined),
   emit: vi.fn().mockResolvedValue(undefined),
   listen: vi.fn().mockResolvedValue(vi.fn()),
 }))
 
+vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }))
 vi.mock('@tauri-apps/api/webviewWindow', () => ({
   getCurrentWebviewWindow: () => ({
     hide: mocks.hide,
@@ -119,22 +121,22 @@ describe('popup-window-controls: ready / close / ESC / drag contract', () => {
   })
 
   describe('close', () => {
-    it('calls window.hide() when close() is invoked', () => {
-      const controls = createPopupControls()
+    it('invalidates the displayed request before closing', () => {
+      const controls = createPopupControls(() => 7)
 
       controls.close()
 
-      expect(mocks.hide).toHaveBeenCalledTimes(1)
+      expect(mocks.invoke).toHaveBeenCalledWith('dismiss_popup', { requestId: 7 })
     })
   })
 
   describe('ESC key', () => {
     it('closes the window when ESC is pressed', () => {
-      createPopupControls()
+      createPopupControls(() => 7)
 
       fireKeydown('Escape')
 
-      expect(mocks.hide).toHaveBeenCalledTimes(1)
+      expect(mocks.invoke).toHaveBeenCalledWith('dismiss_popup', { requestId: 7 })
     })
 
     it('does NOT close the window for non-ESC keys', () => {
@@ -144,7 +146,7 @@ describe('popup-window-controls: ready / close / ESC / drag contract', () => {
       fireKeydown('Tab')
       fireKeydown('a')
 
-      expect(mocks.hide).not.toHaveBeenCalled()
+      expect(mocks.invoke).not.toHaveBeenCalled()
     })
   })
 
@@ -158,7 +160,7 @@ describe('popup-window-controls: ready / close / ESC / drag contract', () => {
     })
 
     it('close() does NOT call startDragging()', () => {
-      const controls = createPopupControls()
+      const controls = createPopupControls(() => 7)
 
       controls.close()
 
@@ -192,7 +194,7 @@ describe('popup-window-controls: ready / close / ESC / drag contract', () => {
 
       fireKeydown('Escape')
 
-      expect(mocks.hide).not.toHaveBeenCalled()
+      expect(mocks.invoke).not.toHaveBeenCalled()
     })
   })
 

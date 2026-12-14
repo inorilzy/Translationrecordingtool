@@ -42,6 +42,13 @@ const selectionRect = ref<Rect | null>(null)
 const desktopBounds = ref({ x: 0, y: 0 })
 const desktopSize = ref({ width: 1, height: 1 })
 const screenPreviews = ref<ScreenPreview[]>([])
+let loadId = 0
+let unlistenClear: (() => void) | null = null
+function clearPreviews() {
+  ++loadId
+  screenPreviews.value = []
+  resetSelection()
+}
 let unlistenReload: (() => void) | null = null
 
 const minCssSelectionSize = 6
@@ -303,10 +310,11 @@ function preloadImage(src: string) {
   })
 }
 
-async function loadSelectionPayload() {
+async function loadSelectionPayload(id: number) {
   screenPreviews.value = []
   const payload = await invoke<SelectionStartPayload>('get_screenshot_selection_payload')
   await Promise.all(payload.screens.map((screen) => preloadImage(screen.image)))
+  if (id !== loadId) return
   desktopBounds.value = {
     x: payload.x,
     y: payload.y,
@@ -321,10 +329,14 @@ async function loadSelectionPayload() {
 }
 
 async function prepareSelectionWindow() {
+  const id = ++loadId
   try {
-    await loadSelectionPayload()
+    await loadSelectionPayload(id)
+    if (id !== loadId) return
     await emit('screenshot-selection-ready')
   } catch (error) {
+    if (id !== loadId) return
+    clearPreviews()
     console.error('加载截图预览失败:', error)
     await emit('screenshot-selection-cancelled')
   }
@@ -341,6 +353,7 @@ function onKeyDown(event: KeyboardEvent) {
 
 onMounted(async () => {
   document.addEventListener('keydown', onKeyDown)
+  unlistenClear = await listen('screenshot-selection-clear', clearPreviews)
   unlistenReload = await listen('screenshot-selection-reload', () => {
     void prepareSelectionWindow()
   })
@@ -350,6 +363,8 @@ onMounted(async () => {
 onUnmounted(() => {
   document.removeEventListener('keydown', onKeyDown)
   unlistenReload?.()
+  unlistenClear?.()
+  clearPreviews()
 })
 </script>
 

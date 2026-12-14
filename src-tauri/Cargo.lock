@@ -6285,6 +6285,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "screenshots",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2",

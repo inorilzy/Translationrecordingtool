@@ -321,57 +321,58 @@ pub fn save_translation_in_connection(
     let explains = serialize_string_list(&translation.explains)?;
     let examples = serialize_string_list(&translation.examples)?;
     let synonyms = serialize_string_list(&translation.synonyms)?;
-    let access_count_clause = if increment_access_count {
-        "access_count = access_count + 1,"
+    // Keep the version we return tied to our own write, even across connections.
+    // Every fresh lookup advances access_count, including two in the same second.
+    let tx = connection
+        .unchecked_transaction()
+        .map_err(|e| e.to_string())?;
+    let sql = if increment_access_count {
+        "INSERT INTO translations (source_text, translated_text, phonetic, us_phonetic, uk_phonetic, audio_url, explains, examples, synonyms, source_lang, target_lang, word_type, created_at, access_count, is_favorite)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0)
+         ON CONFLICT(source_text, source_lang, target_lang) DO UPDATE SET
+            translated_text = excluded.translated_text,
+            phonetic = excluded.phonetic, us_phonetic = excluded.us_phonetic,
+            uk_phonetic = excluded.uk_phonetic, audio_url = excluded.audio_url,
+            explains = excluded.explains, examples = excluded.examples, synonyms = excluded.synonyms,
+            word_type = excluded.word_type, access_count = access_count + 1,
+            created_at = excluded.created_at"
     } else {
-        ""
+        // A supplement must never insert, increment, or undo a later lookup.
+        "UPDATE translations SET translated_text=?2, phonetic=?3, us_phonetic=?4, uk_phonetic=?5,
+            audio_url=?6, explains=?7, examples=?8, synonyms=?9, word_type=?12
+         WHERE source_text=?1 AND source_lang=?10 AND target_lang=?11
+           AND created_at=?13 AND access_count=?14 AND id=?15"
     };
-
-    connection
-        .execute(
-            &format!(
-                "INSERT INTO translations (source_text, translated_text, phonetic, us_phonetic, uk_phonetic, audio_url, explains, examples, synonyms, source_lang, target_lang, word_type, created_at, access_count, is_favorite)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0)
-                 ON CONFLICT(source_text, source_lang, target_lang)
-                 DO UPDATE SET
-                    translated_text = excluded.translated_text,
-                    phonetic = excluded.phonetic,
-                    us_phonetic = excluded.us_phonetic,
-                    uk_phonetic = excluded.uk_phonetic,
-                    audio_url = excluded.audio_url,
-                    explains = excluded.explains,
-                    examples = excluded.examples,
-                    synonyms = excluded.synonyms,
-                    word_type = excluded.word_type,
-                    {} created_at = excluded.created_at",
-                access_count_clause
-            ),
-            params![
-                translation.source_text,
-                translation.translated_text,
-                translation.phonetic,
-                translation.us_phonetic,
-                translation.uk_phonetic,
-                translation.audio_url,
-                explains,
-                examples,
-                synonyms,
-                translation.source_lang,
-                translation.target_lang,
-                translation.word_type,
-                translation.created_at,
-                translation.access_count,
-            ],
-        )
+    let mut values: Vec<&dyn rusqlite::ToSql> = vec![
+        &translation.source_text,
+        &translation.translated_text,
+        &translation.phonetic,
+        &translation.us_phonetic,
+        &translation.uk_phonetic,
+        &translation.audio_url,
+        &explains,
+        &examples,
+        &synonyms,
+        &translation.source_lang,
+        &translation.target_lang,
+        &translation.word_type,
+        &translation.created_at,
+        &translation.access_count,
+    ];
+    if !increment_access_count {
+        values.push(&translation.id);
+    }
+    tx.execute(sql, values.as_slice())
         .map_err(|e| format!("保存翻译记录失败: {}", e))?;
-
-    get_translation_by_lookup_key_in_connection(
-        connection,
+    let saved = get_translation_by_lookup_key_in_connection(
+        &tx,
         &translation.source_text,
         &translation.source_lang,
         &translation.target_lang,
     )?
-    .ok_or_else(|| "保存翻译记录后未找到该记录".to_string())
+    .ok_or_else(|| "保存翻译记录后未找到该记录".to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(saved)
 }
 
 pub fn toggle_favorite_in_connection(
@@ -579,6 +580,31 @@ mod tests {
         assert_eq!(persisted.access_count, 2);
         assert_eq!(persisted.is_favorite, 1);
         assert_eq!(persisted.created_at, 200);
+    }
+
+    #[test]
+    fn stale_enrichment_cannot_replace_newer_same_word_or_undo_favorite() {
+        for timestamp in [100, 120] {
+            let db = setup_connection();
+            let mut old =
+                save_translation_in_connection(&db, &sample_translation("hello", 100), true)
+                    .unwrap();
+            let current =
+                save_translation_in_connection(&db, &sample_translation("hello", timestamp), true)
+                    .unwrap();
+            toggle_favorite_in_connection(&db, current.id.unwrap(), true).unwrap();
+            old.translated_text = "stale".into();
+            let saved = save_translation_in_connection(&db, &old, false).unwrap();
+            assert_eq!(saved.access_count, 2);
+            assert_eq!(saved.created_at, timestamp);
+            assert_eq!(saved.translated_text, current.translated_text);
+            assert_eq!(saved.is_favorite, 1);
+            let mut enriched = current;
+            enriched.us_phonetic = Some("new".into());
+            let saved = save_translation_in_connection(&db, &enriched, false).unwrap();
+            assert_eq!(saved.us_phonetic.as_deref(), Some("new"));
+            assert_eq!((saved.access_count, saved.is_favorite), (2, 1));
+        }
     }
 
     #[test]
