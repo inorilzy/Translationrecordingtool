@@ -22,6 +22,8 @@ const bodyRef = ref<HTMLElement | null>(null)
 
 // Window controls (ESC, close, drag, popup-ready)
 let requestId = 0
+let confirmedFavorite: { requestId: number; id: number; value: number } | null = null
+
 function currentEvent(payload: { requestId?: number }) {
   const id = payload.requestId ?? requestId
   if (id < requestId) return false
@@ -75,7 +77,11 @@ async function resizePopupToContent() {
 }
 
 async function applyTranslation(payload: Translation, resetScroll: boolean) {
-  currentTranslation.value = { ...payload }
+  // Enrichment may carry a snapshot from before the popup's last successful save.
+  const isFavorite = confirmedFavorite?.requestId === requestId && confirmedFavorite.id === payload.id
+    ? confirmedFavorite.value
+    : payload.is_favorite
+  currentTranslation.value = { ...payload, is_favorite: isFavorite }
   loading.value = false
   error.value = ''
 
@@ -166,15 +172,21 @@ async function toggleFavorite() {
     return
   }
 
-  const viewed = currentTranslation.value
-  const newState = viewed.is_favorite ? 0 : 1
+  const change = {
+    requestId,
+    id: currentTranslation.value.id,
+    value: currentTranslation.value.is_favorite ? 0 : 1,
+  }
 
   try {
     await invoke('toggle_favorite', {
-      id: currentTranslation.value.id,
-      isFavorite: newState === 1,
+      id: change.id,
+      isFavorite: change.value === 1,
     })
-    viewed.is_favorite = newState
+    // An update can replace the displayed object without starting a new lookup.
+    if (requestId !== change.requestId || currentTranslation.value?.id !== change.id) return
+    confirmedFavorite = change
+    currentTranslation.value.is_favorite = change.value
   } catch (e) {
     console.error('更新收藏状态失败:', e)
   }

@@ -85,6 +85,12 @@ function translationRecord(overrides: Partial<TranslationRecord> = {}): Translat
   }
 }
 
+function deferFavoriteSave() {
+  let finishSave!: () => void
+  coreMocks.invoke.mockReturnValueOnce(new Promise<void>(resolve => { finishSave = resolve }))
+  return finishSave
+}
+
 async function mountPopup() {
   const wrapper = mount(PopupWindow)
   await vi.waitFor(() => {
@@ -234,6 +240,49 @@ describe('PopupWindow runtime contract', () => {
     await emitPopupEvent('theme-changed', { theme: 'dark' })
 
     expect(settingsMocks.applyTheme).toHaveBeenLastCalledWith('dark')
+  })
+
+  it.each(['before', 'after'])('keeps the new favorite when enrichment arrives %s the save resolves', async (timing) => {
+    const wrapper = await mountPopup()
+    const result = { ...translationRecord(), requestId: 7 }
+    await emitPopupEvent('translation-result', result)
+    const finishSave = deferFavoriteSave()
+    await wrapper.get('.favorite-btn').trigger('click')
+    expect(coreMocks.invoke).toHaveBeenCalledWith('toggle_favorite', { id: 1, isFavorite: true })
+
+    const enrich = () => emitPopupEvent('translation-update', { ...result, examples: ['Hello, world!'] })
+    if (timing === 'before') await enrich()
+    expect(wrapper.get('.favorite-btn').text()).toBe('☆ 收藏')
+    finishSave()
+    await flushPromises()
+    if (timing === 'after') await enrich()
+
+    expect(wrapper.text()).toContain('Hello, world!')
+    expect(wrapper.get('.favorite-btn').text()).toBe('★ 已收藏')
+    await wrapper.get('.favorite-btn').trigger('click')
+    expect(coreMocks.invoke).toHaveBeenLastCalledWith('toggle_favorite', { id: 1, isFavorite: false })
+    await emitPopupEvent('translation-update', { ...result, is_favorite: 1 })
+    expect(wrapper.get('.favorite-btn').text()).toBe('☆ 收藏')
+
+    await emitPopupEvent('translation-result', { ...result, requestId: 8, is_favorite: 1 })
+    expect(wrapper.get('.favorite-btn').text()).toBe('★ 已收藏')
+    wrapper.unmount()
+  })
+
+  it.each([
+    { requestId: 8, id: 1 },
+    { requestId: 7, id: 2 },
+  ])('does not apply a pending save to request $requestId, record $id', async ({ requestId, id }) => {
+    const wrapper = await mountPopup()
+    await emitPopupEvent('translation-result', { ...translationRecord(), requestId: 7 })
+    const finishSave = deferFavoriteSave()
+    await wrapper.get('.favorite-btn').trigger('click')
+
+    await emitPopupEvent('translation-result', { ...translationRecord({ id }), requestId })
+    finishSave()
+    await flushPromises()
+    expect(wrapper.get('.favorite-btn').text()).toBe('☆ 收藏')
+    wrapper.unmount()
   })
 
   it('keeps favorite and main-window actions on their existing commands', async () => {
