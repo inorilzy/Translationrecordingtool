@@ -5,7 +5,7 @@ import { listen } from '@tauri-apps/api/event'
 import { LogicalSize } from '@tauri-apps/api/dpi'
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import type { Translation } from '../stores/translation'
-import { applyTheme as applyDocumentTheme, defaultSettings, getSettingsSnapshot } from '../lib/settings'
+import { applyTheme as applyDocumentTheme, defaultSettings } from '../lib/settings'
 import { createPopupControls } from './popup-window-controls'
 
 const POPUP_WIDTH = 420
@@ -21,7 +21,16 @@ const error = ref('')
 const bodyRef = ref<HTMLElement | null>(null)
 
 // Window controls (ESC, close, drag, popup-ready)
-const controls = createPopupControls()
+let requestId = 0
+let confirmedFavorite: { requestId: number; id: number; value: number } | null = null
+
+function currentEvent(payload: { requestId?: number }) {
+  const id = payload.requestId ?? requestId
+  if (id < requestId) return false
+  requestId = id
+  return true
+}
+const controls = createPopupControls(() => requestId)
 
 const isSentence = computed(() => {
   const text = currentTranslation.value?.source_text?.trim() ?? ''
@@ -68,7 +77,11 @@ async function resizePopupToContent() {
 }
 
 async function applyTranslation(payload: Translation, resetScroll: boolean) {
-  currentTranslation.value = { ...payload }
+  // Enrichment may carry a snapshot from before the popup's last successful save.
+  const isFavorite = confirmedFavorite?.requestId === requestId && confirmedFavorite.id === payload.id
+    ? confirmedFavorite.value
+    : payload.is_favorite
+  currentTranslation.value = { ...payload, is_favorite: isFavorite }
   loading.value = false
   error.value = ''
 
@@ -89,7 +102,7 @@ watch(
 
 onMounted(async () => {
   try {
-    const settings = await getSettingsSnapshot()
+    const settings = await invoke<{ theme: string }>('get_theme')
     applyTheme(settings.theme)
   } catch (e) {
     console.error('加载弹窗主题失败，回退到默认主题:', e)
@@ -102,7 +115,8 @@ onMounted(async () => {
   })
 
   // 监听翻译结果
-  unlistenTranslationStarted = await listen<{ message?: string }>('translation-started', (event) => {
+  unlistenTranslationStarted = await listen<{ requestId: number; message?: string }>('translation-started', (event) => {
+    if (!currentEvent(event.payload)) return
     applyTheme()
     loading.value = true
     loadingMessage.value = event.payload?.message || '翻译中...'
@@ -110,17 +124,20 @@ onMounted(async () => {
     currentTranslation.value = null
   })
 
-  unlistenTranslationResult = await listen<Translation>('translation-result', async (event) => {
+  unlistenTranslationResult = await listen<Translation & { requestId: number }>('translation-result', async (event) => {
+    if (!currentEvent(event.payload)) return
     applyTheme()
     await applyTranslation(event.payload, true)
   })
 
-  unlistenTranslationUpdate = await listen<Translation>('translation-update', async (event) => {
+  unlistenTranslationUpdate = await listen<Translation & { requestId: number }>('translation-update', async (event) => {
+    if (!currentEvent(event.payload)) return
     applyTheme()
     await applyTranslation(event.payload, false)
   })
 
-  unlistenTranslationFailed = await listen<{ message?: string }>('translation-failed', (event) => {
+  unlistenTranslationFailed = await listen<{ requestId: number; message?: string }>('translation-failed', (event) => {
+    if (!currentEvent(event.payload)) return
     applyTheme()
     loading.value = false
     error.value = event.payload?.message || '翻译失败'
@@ -155,14 +172,21 @@ async function toggleFavorite() {
     return
   }
 
-  const newState = currentTranslation.value.is_favorite ? 0 : 1
+  const change = {
+    requestId,
+    id: currentTranslation.value.id,
+    value: currentTranslation.value.is_favorite ? 0 : 1,
+  }
 
   try {
     await invoke('toggle_favorite', {
-      id: currentTranslation.value.id,
-      isFavorite: newState === 1,
+      id: change.id,
+      isFavorite: change.value === 1,
     })
-    currentTranslation.value.is_favorite = newState
+    // An update can replace the displayed object without starting a new lookup.
+    if (requestId !== change.requestId || currentTranslation.value?.id !== change.id) return
+    confirmedFavorite = change
+    currentTranslation.value.is_favorite = change.value
   } catch (e) {
     console.error('更新收藏状态失败:', e)
   }
@@ -170,8 +194,9 @@ async function toggleFavorite() {
 
 async function openMainWindow() {
   try {
+    const viewed = requestId
     await invoke('open_main_translate_window')
-    controls.close()
+    if (requestId === viewed) controls.close()
   } catch (e) {
     console.error('打开主界面失败:', e)
   }

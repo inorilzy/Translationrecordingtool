@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core'
 import { onUnmounted } from 'vue'
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 
@@ -13,11 +14,14 @@ export interface PopupControls {
   cleanup: () => void
 }
 
-export function createPopupControls(): PopupControls {
+export function createPopupControls(currentRequest = () => 0): PopupControls {
   const appWindow = getCurrentWebviewWindow()
 
   function close() {
-    appWindow.hide()
+    const requestId = currentRequest()
+    void invoke('dismiss_popup', { requestId }).catch(() => {
+      if (currentRequest() === requestId) void appWindow.hide()
+    })
   }
 
   function startDragging() {

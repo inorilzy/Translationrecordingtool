@@ -70,10 +70,7 @@ async function handleTranslate() {
 }
 
 async function handleScreenshotTranslate() {
-  const result = await store.translateScreenshot()
-  if (result?.source_text) {
-    inputText.value = result.source_text
-  }
+  await store.translateScreenshot()
 }
 
 async function handlePaste(event: ClipboardEvent) {
@@ -85,11 +82,9 @@ async function handlePaste(event: ClipboardEvent) {
   event.preventDefault()
 
   try {
+    const before = inputText.value
     const imageBase64 = await readFileAsDataUrl(imageFile)
-    const result = await store.translateImage(imageBase64)
-    if (result?.source_text) {
-      inputText.value = result.source_text
-    }
+    if (before === inputText.value) await store.translateImage(imageBase64)
   } catch (error) {
     store.error = error instanceof Error ? error.message : String(error)
   }

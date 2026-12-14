@@ -62,6 +62,8 @@ test.beforeEach(async ({ page }) => {
       },
       invoke: async (cmd: string, args?: Record<string, unknown>) => {
         switch (cmd) {
+          case 'get_theme':
+            return { theme: 'light' }
           case 'get_settings':
             return settings
           case 'load_history':

@@ -33,6 +33,7 @@ const config = ref({
   microsoftTranslatorKey: '',
   microsoftTranslatorRegion: '',
   googleApiKey: '',
+  dictionarySupplementEnabled: false,
   clipboardFallbackEnabled: false,
   ocrEndpoint: 'http://127.0.0.1:8866/ocr',
   ocrEngine: 'native_onnx',
@@ -234,6 +235,7 @@ async function saveApiConfig() {
     && config.value.microsoftTranslatorKey === store.microsoftTranslatorKey
     && config.value.microsoftTranslatorRegion === store.microsoftTranslatorRegion
     && config.value.googleApiKey === store.googleApiKey
+    && config.value.dictionarySupplementEnabled === store.settings.dictionarySupplementEnabled
     && config.value.clipboardFallbackEnabled === store.clipboardFallbackEnabled
     && config.value.ocrEndpoint === store.ocrEndpoint
     && config.value.ocrEngine === store.ocrEngine
@@ -244,19 +246,24 @@ async function saveApiConfig() {
   }
 
   try {
-    await store.updateApiConfig({
+    const submitted = {
       apiKey: config.value.apiKey,
       apiSecret: config.value.apiSecret,
       translationProvider: config.value.translationProvider,
       microsoftTranslatorKey: config.value.microsoftTranslatorKey,
       microsoftTranslatorRegion: config.value.microsoftTranslatorRegion,
       googleApiKey: config.value.googleApiKey,
+      dictionarySupplementEnabled: config.value.dictionarySupplementEnabled,
       clipboardFallbackEnabled: config.value.clipboardFallbackEnabled,
       ocrEndpoint: config.value.ocrEndpoint,
       ocrEngine: 'native_onnx',
       ocrModelProfile: 'small',
       ocrPreloadOnStartup: config.value.ocrPreloadOnStartup,
-    })
+    }
+    await store.updateApiConfig(submitted)
+    for (const field of ['apiKey', 'apiSecret', 'microsoftTranslatorKey', 'googleApiKey'] as const) {
+      if (config.value[field] === submitted[field]) config.value[field] = store[field]
+    }
     notify.success('服务配置已保存')
     if (ocrRuntimeChanged) {
       await refreshOcrStatus()
@@ -281,9 +288,7 @@ async function warmupOcrService() {
 }
 
 async function saveGlobalShortcut() {
-  if (config.value.globalShortcut === store.globalShortcut) {
-    return
-  }
+  const submitted = config.value.globalShortcut
 
   if (config.value.globalShortcut === config.value.screenshotShortcut) {
     notify.error('两个快捷键不能相同')
@@ -292,18 +297,17 @@ async function saveGlobalShortcut() {
   }
 
   try {
-    await store.updateGlobalShortcut(config.value.globalShortcut)
+    await store.updateGlobalShortcut(submitted)
+    if (config.value.globalShortcut !== submitted) return
     notify.success('快捷键已更新')
   } catch (e) {
     notify.error(`更新快捷键失败: ${e}`)
-    config.value.globalShortcut = store.globalShortcut
+    if (config.value.globalShortcut === submitted) config.value.globalShortcut = store.globalShortcut
   }
 }
 
 async function saveScreenshotShortcut() {
-  if (config.value.screenshotShortcut === store.screenshotShortcut) {
-    return
-  }
+  const submitted = config.value.screenshotShortcut
 
   if (config.value.screenshotShortcut === config.value.globalShortcut) {
     notify.error('两个快捷键不能相同')
@@ -312,11 +316,12 @@ async function saveScreenshotShortcut() {
   }
 
   try {
-    await store.updateScreenshotShortcut(config.value.screenshotShortcut)
+    await store.updateScreenshotShortcut(submitted)
+    if (config.value.screenshotShortcut !== submitted) return
     notify.success('截图快捷键已更新')
   } catch (e) {
     notify.error(`更新截图快捷键失败: ${e}`)
-    config.value.screenshotShortcut = store.screenshotShortcut
+    if (config.value.screenshotShortcut === submitted) config.value.screenshotShortcut = store.screenshotShortcut
   }
 }
 
@@ -398,7 +403,8 @@ async function changeTheme() {
         </div>
         <div>
           <h2>翻译与 OCR 服务</h2>
-          <p>单词查询优先使用本地词典；句子、截图 OCR 结果会使用这里选择的在线翻译服务。</p>
+          <p>英文单词先查本地词典，未命中和其他文本使用所选在线翻译服务。</p>
+          <p>密钥存入系统凭据库，不回显。替换时请全选后输入，清空可删除。</p>
           <div class="provider-pill">
             <CheckCircle2 :size="16" :stroke-width="2.2" />
             <span>当前使用：{{ providerName }}</span>
@@ -717,6 +723,13 @@ async function changeTheme() {
       <div class="compact-heading">
         <MousePointer2 :size="19" :stroke-width="2" />
         <h2>划词翻译</h2>
+      </div>
+      <div class="switch-row">
+        <div>
+          <strong>英文词典在线补全</strong>
+          <p>默认关闭。开启后，仅将本地命中的英文单词发送给 Free Dictionary，后台补充音标和例句。</p>
+        </div>
+        <n-switch v-model:value="config.dictionarySupplementEnabled" @update:value="saveApiConfig" />
       </div>
       <div class="switch-row">
         <div>

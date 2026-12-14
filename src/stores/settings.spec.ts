@@ -59,6 +59,7 @@ describe('useSettingsStore', () => {
         translationProvider: 'microsoft',
         microsoftTranslatorKey: 'ms-key',
         microsoftTranslatorRegion: 'eastasia',
+        dictionarySupplementEnabled: false,
         clipboardFallbackEnabled: true,
         ocrEndpoint: 'http://127.0.0.1:8866/ocr',
         ocrEngine: 'native_onnx',
@@ -132,6 +133,7 @@ describe('useSettingsStore', () => {
         microsoftTranslatorKey: 'new-ms-key',
         microsoftTranslatorRegion: 'eastasia',
         googleApiKey: 'new-google-key',
+        dictionarySupplementEnabled: false,
         clipboardFallbackEnabled: true,
         ocrEndpoint: 'http://127.0.0.1:8866/ocr',
         ocrEngine: 'native_onnx',
@@ -146,18 +148,19 @@ describe('useSettingsStore', () => {
         microsoftTranslatorKey: 'new-ms-key',
         microsoftTranslatorRegion: 'eastasia',
         googleApiKey: 'new-google-key',
+        dictionarySupplementEnabled: false,
         clipboardFallbackEnabled: true,
         ocrEndpoint: 'http://127.0.0.1:8866/ocr',
         ocrEngine: 'native_onnx',
         ocrModelProfile: 'small',
         ocrPreloadOnStartup: false,
       })
-      expect(store.apiKey).toBe('new-key')
-      expect(store.apiSecret).toBe('new-secret')
+      expect(store.apiKey).toBe('••••••••')
+      expect(store.apiSecret).toBe('••••••••')
       expect(store.translationProvider).toBe('microsoft')
-      expect(store.microsoftTranslatorKey).toBe('new-ms-key')
+      expect(store.microsoftTranslatorKey).toBe('••••••••')
       expect(store.microsoftTranslatorRegion).toBe('eastasia')
-      expect(store.googleApiKey).toBe('new-google-key')
+      expect(store.googleApiKey).toBe('••••••••')
       expect(store.clipboardFallbackEnabled).toBe(true)
       expect(store.ocrEndpoint).toBe('http://127.0.0.1:8866/ocr')
       expect(store.ocrEngine).toBe('native_onnx')
@@ -176,6 +179,7 @@ describe('useSettingsStore', () => {
         microsoftTranslatorKey: 'bad-ms-key',
         microsoftTranslatorRegion: 'westus',
         googleApiKey: 'bad-google-key',
+        dictionarySupplementEnabled: false,
         clipboardFallbackEnabled: false,
         ocrEndpoint: 'http://bad.local/ocr',
         ocrEngine: 'native_onnx',
@@ -193,8 +197,27 @@ describe('useSettingsStore', () => {
     })
   })
 
+  it('serializes rapid changes across both shortcuts even if a registration fails', async () => {
+    let finish!: () => void
+    invokeMock.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve }))
+      .mockRejectedValueOnce(new Error('occupied')).mockResolvedValueOnce('')
+    const store = useSettingsStore()
+    const first = store.updateGlobalShortcut('F7')
+    const second = store.updateScreenshotShortcut('F8').catch(() => {})
+    const third = store.updateGlobalShortcut('F9')
+    await Promise.resolve()
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+    finish()
+    await Promise.all([first, second, third])
+    expect(invokeMock.mock.calls.map(([, args]) => args)).toEqual([
+      { newShortcut: 'F7' }, { newShortcut: 'F8' }, { newShortcut: 'F9' },
+    ])
+    expect(store.globalShortcut).toBe('F9')
+    expect(store.screenshotShortcut).toBe('Ctrl+Shift+Q')
+  })
+
   describe('updateGlobalShortcut', () => {
-    it('sends old and new shortcut to backend', async () => {
+    it('sends only the new shortcut to backend', async () => {
       invokeMock.mockResolvedValue(undefined)
 
       const store = useSettingsStore()
@@ -202,7 +225,6 @@ describe('useSettingsStore', () => {
       await store.updateGlobalShortcut('Ctrl+Shift+T')
 
       expect(invokeMock).toHaveBeenCalledWith('update_global_shortcut', {
-        oldShortcut: 'Ctrl+Q',
         newShortcut: 'Ctrl+Shift+T',
       })
       expect(store.globalShortcut).toBe('Ctrl+Shift+T')
@@ -291,7 +313,7 @@ describe('useSettingsStore', () => {
   })
 
   describe('updateScreenshotShortcut', () => {
-    it('sends old and new screenshot shortcut to backend', async () => {
+    it('sends only the new screenshot shortcut to backend', async () => {
       invokeMock.mockResolvedValue(undefined)
 
       const store = useSettingsStore()
@@ -299,7 +321,6 @@ describe('useSettingsStore', () => {
       await store.updateScreenshotShortcut('Ctrl+Shift+S')
 
       expect(invokeMock).toHaveBeenCalledWith('update_screenshot_shortcut', {
-        oldShortcut: 'Ctrl+Shift+Q',
         newShortcut: 'Ctrl+Shift+S',
       })
       expect(store.screenshotShortcut).toBe('Ctrl+Shift+S')

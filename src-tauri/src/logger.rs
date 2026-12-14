@@ -121,6 +121,11 @@ pub(crate) fn capture_logs_for_test(operation: impl FnOnce()) -> String {
         }
     }
 
+    // Tracing rebuilds its process-wide callsite cache as each test subscriber
+    // enters/leaves scope. Concurrent temporary subscribers could lose even
+    // the positive controls in otherwise valid redaction tests.
+    static CAPTURE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _guard = CAPTURE.lock();
     let buffer = MemoryWriter::default();
     let writer = buffer.clone();
     let subscriber = fmt::Subscriber::builder()

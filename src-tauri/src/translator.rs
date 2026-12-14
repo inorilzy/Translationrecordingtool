@@ -10,6 +10,7 @@ pub struct YoudaoResponse {
     #[serde(rename = "errorCode")]
     pub error_code: String,
     pub translation: Option<Vec<String>>,
+    l: Option<String>,
     pub basic: Option<YoudaoBasic>,
 }
 
@@ -21,7 +22,14 @@ pub struct YoudaoBasic {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct MicrosoftTranslatorItem {
+    #[serde(rename = "detectedLanguage")]
+    detected: Option<MicrosoftDetectedLanguage>,
     translations: Vec<MicrosoftTranslationItem>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct MicrosoftDetectedLanguage {
+    language: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -70,9 +78,9 @@ pub struct Definition {
 // Unknown strings can contain echoed credentials, input, or forged log lines.
 fn safe_youdao_error_code(code: &str) -> &str {
     match code {
-        "0" | "101" | "102" | "103" | "104" | "105" | "106" | "107" | "108" | "109"
-        | "110" | "111" | "112" | "113" | "201" | "202" | "203" | "301" | "302"
-        | "303" | "304" | "401" | "411" | "412" => code,
+        "0" | "101" | "102" | "103" | "104" | "105" | "106" | "107" | "108" | "109" | "110"
+        | "111" | "112" | "113" | "201" | "202" | "203" | "301" | "302" | "303" | "304" | "401"
+        | "411" | "412" => code,
         _ => "unknown",
     }
 }
@@ -109,24 +117,70 @@ mod youdao_log_tests {
                 "errorCode": raw_code,
                 "translation": ["SYNTHETIC_TRANSLATION"],
                 "basic": {"phonetic": "SYNTHETIC_PHONETIC", "explains": ["SYNTHETIC_EXPLAINS"]}
-            })).unwrap();
+            }))
+            .unwrap();
             let logs = crate::logger::capture_logs_for_test(|| {
                 let result = validate_youdao_response(&response);
                 if raw_code == "0" {
                     assert!(result.is_ok());
                 } else {
-                    assert_eq!(result.unwrap_err(), format!("翻译失败，错误码: {}", safe_code));
+                    assert_eq!(
+                        result.unwrap_err(),
+                        format!("翻译失败，错误码: {}", safe_code)
+                    );
                 }
             });
-            assert!(logs.contains(&format!("有道翻译 API 响应: 错误码 {}, 译文条数 1", safe_code)));
+            assert!(logs.contains(&format!(
+                "有道翻译 API 响应: 错误码 {}, 译文条数 1",
+                safe_code
+            )));
             if raw_code != "0" {
                 assert!(logs.contains(&format!("翻译失败，错误码: {}", safe_code)));
             }
-            for marker in ["SYNTHETIC_ERROR_CODE", "forged log", "SYNTHETIC_TRANSLATION", "SYNTHETIC_PHONETIC", "SYNTHETIC_EXPLAINS", "999999"] {
+            for marker in [
+                "SYNTHETIC_ERROR_CODE",
+                "forged log",
+                "SYNTHETIC_TRANSLATION",
+                "SYNTHETIC_PHONETIC",
+                "SYNTHETIC_EXPLAINS",
+                "999999",
+            ] {
                 assert!(!logs.contains(marker));
             }
         }
     }
+}
+
+// Youdao v3 counts characters, not UTF-8 bytes. Use the same unit for
+// the threshold, count and boundaries (including short CJK selections).
+fn youdao_v3_input(text: &str) -> String {
+    let count = text.chars().count();
+    if count <= 20 {
+        return text.to_owned();
+    }
+    let first: String = text.chars().take(10).collect();
+    let last: String = text.chars().skip(count - 10).collect();
+    format!("{first}{count}{last}")
+}
+
+#[test]
+fn youdao_v3_input_uses_scalar_boundaries() {
+    for text in [
+        "これはテスト。",
+        "今日はいい天気ですね。",
+        "1234567890123456789中",
+        "🌏",
+    ] {
+        assert_eq!(youdao_v3_input(text), text);
+    }
+    assert_eq!(
+        youdao_v3_input("0123456789雪abcdefghij"),
+        "012345678921abcdefghij"
+    );
+    assert_eq!(
+        youdao_v3_input(&"你".repeat(21)),
+        "你你你你你你你你你你21你你你你你你你你你你"
+    );
 }
 
 pub async fn translate_text(
@@ -141,16 +195,7 @@ pub async fn translate_text(
         .as_secs()
         .to_string();
 
-    let input = if text.len() > 20 {
-        let chars: Vec<char> = text.chars().collect();
-        let len = chars.len();
-        let start: String = chars.iter().take(10).collect();
-        let end: String = chars.iter().skip(len - 10).collect();
-        format!("{}{}{}", start, len, end)
-    } else {
-        text.to_string()
-    };
-
+    let input = youdao_v3_input(text);
     let sign_str = format!("{}{}{}{}{}", app_key, input, salt, timestamp, app_secret);
     let mut hasher = Sha256::new();
     hasher.update(sign_str.as_bytes());
@@ -203,6 +248,9 @@ pub async fn translate_text(
     }
 
     Ok(TranslationContent {
+        source_lang: result
+            .l
+            .and_then(|pair| pair.split_once("2").map(|(from, _)| from.to_owned())),
         translated_text,
         phonetic,
         us_phonetic: None,
@@ -256,9 +304,11 @@ pub async fn translate_with_microsoft(
         err_msg
     })?;
 
+    let source_lang = detected_microsoft_language(&result);
     let translated_text = parse_microsoft_translation_items(result)?;
 
     Ok(TranslationContent {
+        source_lang,
         translated_text,
         phonetic: None,
         us_phonetic: None,
@@ -284,6 +334,8 @@ struct GoogleTranslateData {
 
 #[derive(Debug, Deserialize)]
 struct GoogleTranslationItem {
+    #[serde(rename = "detectedSourceLanguage")]
+    source_lang: Option<String>,
     #[serde(rename = "translatedText")]
     translated_text: Option<String>,
 }
@@ -410,15 +462,19 @@ pub async fn translate_with_google(
         return Err(err_msg);
     }
 
-    let translated_text = result
+    let translated = result
         .data
         .and_then(|data| data.translations)
         .and_then(|items| items.into_iter().next())
-        .and_then(|item| item.translated_text)
+        .ok_or_else(|| "未获取到 Google 翻译结果".to_string())?;
+    let source_lang = translated.source_lang;
+    let translated_text = translated
+        .translated_text
         .filter(|text| !text.trim().is_empty())
         .ok_or_else(|| "未获取到 Google 翻译结果".to_string())?;
 
     Ok(TranslationContent {
+        source_lang,
         translated_text,
         phonetic: None,
         us_phonetic: None,
@@ -504,10 +560,7 @@ pub async fn translate_with_google_free(text: &str) -> Result<TranslationContent
 
     let status = response.status();
     if !status.is_success() {
-        let message = format!(
-            "Google 翻译（免费接口）返回错误: HTTP {}",
-            status.as_u16()
-        );
+        let message = format!("Google 翻译（免费接口）返回错误: HTTP {}", status.as_u16());
         error!("{}", message);
         return Err(message);
     }
@@ -519,9 +572,18 @@ pub async fn translate_with_google_free(text: &str) -> Result<TranslationContent
     })?;
 
     Ok(TranslationContent {
+        source_lang: result
+            .get(1)
+            .and_then(|v| v.get(0))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
         translated_text: parse_google_free_response(&result)?,
         ..TranslationContent::default()
     })
+}
+
+fn detected_microsoft_language(items: &[MicrosoftTranslatorItem]) -> Option<String> {
+    items.first()?.detected.as_ref()?.language.clone()
 }
 
 fn parse_microsoft_translation_items(
@@ -567,6 +629,7 @@ pub async fn translate_with_microsoft_free(text: &str) -> Result<TranslationCont
     })?;
 
     Ok(TranslationContent {
+        source_lang: detected_microsoft_language(&result),
         translated_text: parse_microsoft_translation_items(result)?,
         ..TranslationContent::default()
     })
@@ -578,7 +641,10 @@ pub async fn fetch_free_dictionary_supplement(
     let url = format!("https://api.dictionaryapi.dev/api/v2/entries/en/{}", word);
 
     // 工单03：URL 路径包含查询单词，日志只记录字符数。
-    debug!("查询 Free Dictionary API，单词字符数: {}", word.chars().count());
+    debug!(
+        "查询 Free Dictionary API，单词字符数: {}",
+        word.chars().count()
+    );
 
     let response = crate::http_client::shared_client()
         .get(&url)
@@ -748,7 +814,10 @@ mod free_channel_tests {
             "entity-looking &lt; text stays source text",
             "中文 & English",
         ] {
-            assert_eq!(unescape_translation_markup(&escape_translation_markup(text)), text);
+            assert_eq!(
+                unescape_translation_markup(&escape_translation_markup(text)),
+                text
+            );
         }
     }
 
@@ -836,8 +905,12 @@ mod google_error_tests {
                     "message": FAKE_KEY,
                     "errors": [{"reason": reason, "message": FAKE_KEY}]
                 }
-            })).unwrap();
-            for status in [reqwest::StatusCode::FORBIDDEN, reqwest::StatusCode::TOO_MANY_REQUESTS] {
+            }))
+            .unwrap();
+            for status in [
+                reqwest::StatusCode::FORBIDDEN,
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+            ] {
                 let message = response.service_error(status).unwrap();
                 assert!(message.contains("每分钟速率限制"));
                 assert!(message.contains("不是每月字符额度"));
@@ -847,7 +920,8 @@ mod google_error_tests {
         }
         let daily: GoogleTranslateResponse = serde_json::from_value(serde_json::json!({
             "error": {"errors": [{"reason": "dailyLimitExceeded"}]}
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(daily
             .service_error(reqwest::StatusCode::FORBIDDEN)
             .unwrap()
@@ -855,8 +929,11 @@ mod google_error_tests {
 
         let response: GoogleTranslateResponse = serde_json::from_value(serde_json::json!({
             "error": {"errors": [{"reason": FAKE_KEY}]}
-        })).unwrap();
-        let message = response.service_error(reqwest::StatusCode::FORBIDDEN).unwrap();
+        }))
+        .unwrap();
+        let message = response
+            .service_error(reqwest::StatusCode::FORBIDDEN)
+            .unwrap();
         assert_eq!(message, "Google 翻译 API 返回错误: HTTP 403");
         assert_no_credential(&message);
     }
@@ -892,7 +969,10 @@ mod log_privacy_tests {
             .build()
             .unwrap_err()
             .with_url(url);
-        assert!(error.to_string().contains(WORD_MARKER), "前置条件：原始错误带 URL");
+        assert!(
+            error.to_string().contains(WORD_MARKER),
+            "前置条件：原始错误带 URL"
+        );
         let message = provider_http_error("Free Dictionary API", "请求失败", error);
         assert!(!message.contains(WORD_MARKER), "{message}");
         assert!(!message.contains("dictionaryapi.dev"), "{message}");

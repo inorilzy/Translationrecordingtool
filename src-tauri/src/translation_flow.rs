@@ -29,7 +29,7 @@ pub trait ProviderGateway: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolutionStage {
     InputAccepted { text: String },
-    LocalResultAvailable(TranslationResult),
+    LocalResultAvailable(TranslationResult, OfflineDictionaryEntry),
     EnrichmentAvailable(TranslationResult),
     RemoteTranslationInProgress,
     Completed(TranslationResult),
@@ -55,6 +55,7 @@ pub async fn resolve_translation<D, P, F, C>(
     providers: &P,
     config: &TranslationConfig,
     text: &str,
+    defer_supplement: bool,
     mut report: F,
     is_cancelled: C,
 ) -> Result<TranslationResult, ResolutionError>
@@ -88,7 +89,7 @@ where
     if is_word {
         let local_entry = lookup_local(dictionary, text).map_err(ResolutionError::Failed)?;
 
-        if let Some(entry) = local_entry {
+        if let Some(entry) = local_entry.filter(|e| !e.translated_text.trim().is_empty()) {
             let local_result = TranslationResult::from_content(
                 text.to_string(),
                 content_from_dictionary_entry(entry.clone()),
@@ -96,8 +97,17 @@ where
             report_stage(
                 &mut report,
                 &is_cancelled,
-                ResolutionStage::LocalResultAvailable(local_result.clone()),
+                ResolutionStage::LocalResultAvailable(local_result.clone(), entry.clone()),
             )?;
+
+            if config.suppress_supplement || defer_supplement {
+                report_stage(
+                    &mut report,
+                    &is_cancelled,
+                    ResolutionStage::Completed(local_result.clone()),
+                )?;
+                return Ok(local_result);
+            }
 
             let supplement = dictionary.fetch_supplement(text).await;
             ensure_active(&is_cancelled)?;
@@ -132,25 +142,9 @@ where
             return Ok(final_result);
         }
 
-        info!("本地词典未命中，尝试 Free Dictionary");
-        let dictionary_error = match dictionary.fetch_supplement(text).await {
-            Ok(Some(supplement)) => {
-                ensure_active(&is_cancelled)?;
-                let result = TranslationResult::from_content(
-                    text.to_string(),
-                    content_from_supplement(text, supplement),
-                );
-                report_stage(
-                    &mut report,
-                    &is_cancelled,
-                    ResolutionStage::Completed(result.clone()),
-                )?;
-                return Ok(result);
-            }
-            Ok(None) => format!("未找到单词 \"{}\" 的释义", text),
-            Err(error) => format!("查询单词失败: {}", error),
-        };
-
+        // An English definition or the input itself is not a Chinese translation.
+        // Use Free Dictionary only for enriching an existing English local hit.
+        let dictionary_error = format!("未找到单词 \"{}\" 的释义", text);
         return resolve_remote(
             providers,
             config,
@@ -233,44 +227,28 @@ fn lookup_local<D>(dictionary: &D, text: &str) -> Result<Option<OfflineDictionar
 where
     D: DictionaryGateway,
 {
-    if !is_local_dictionary_candidate(text) {
-        return Ok(None);
-    }
-
+    // is_single_word already validated every segment, including contractions.
     dictionary.lookup_local(text)
 }
 
 pub fn is_local_dictionary_candidate(text: &str) -> bool {
-    !text.contains(' ')
+    !text.is_empty()
+        && !text.contains(' ')
         && !text.contains(',')
         && !text.contains('.')
         && text.chars().all(|ch| ch.is_ascii_alphabetic())
 }
 
 pub fn is_single_word(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty()
-        || trimmed.contains(' ')
-        || trimmed.contains(',')
-        || trimmed.contains('.')
-        || trimmed.contains('!')
-        || trimmed.contains('?')
-    {
-        return false;
-    }
-
-    let has_internal_uppercase = trimmed.chars().skip(1).any(char::is_uppercase);
-    if has_internal_uppercase {
-        return false;
-    }
-
-    trimmed
-        .chars()
-        .all(|character| character.is_alphabetic() || character == '\'' || character == '-')
+    let word = text.trim();
+    !word.is_empty()
+        && !word.bytes().skip(1).any(|b| b.is_ascii_uppercase())
+        && word.split(['\'', '-']).all(is_local_dictionary_candidate)
 }
 
-fn content_from_dictionary_entry(entry: OfflineDictionaryEntry) -> TranslationContent {
+pub(crate) fn content_from_dictionary_entry(entry: OfflineDictionaryEntry) -> TranslationContent {
     TranslationContent {
+        source_lang: Some("en".to_owned()),
         translated_text: entry.translated_text,
         phonetic: entry.phonetic,
         us_phonetic: entry.us_phonetic,
@@ -280,30 +258,6 @@ fn content_from_dictionary_entry(entry: OfflineDictionaryEntry) -> TranslationCo
         examples: entry.examples,
         synonyms: entry.synonyms,
         word_type: entry.word_type,
-    }
-}
-
-fn content_from_supplement(
-    source_text: &str,
-    supplement: FreeDictionarySupplement,
-) -> TranslationContent {
-    let translated_text = supplement
-        .explains
-        .first()
-        .and_then(|explanation| explanation.split(". ").nth(1))
-        .unwrap_or(source_text)
-        .to_string();
-
-    TranslationContent {
-        translated_text,
-        phonetic: supplement.phonetic.clone(),
-        us_phonetic: supplement.phonetic,
-        uk_phonetic: None,
-        audio_url: supplement.audio_url,
-        explains: supplement.explains,
-        examples: supplement.examples,
-        synonyms: supplement.synonyms,
-        word_type: None,
     }
 }
 
@@ -437,6 +391,74 @@ mod tests {
     }
 
     #[test]
+    fn only_local_english_hits_can_request_an_english_supplement() {
+        tauri::async_runtime::block_on(async {
+            for text in ["おはよう", "上海", "hello", "한글", "---"] {
+                let dictionary = FakeDictionary {
+                    supplements: Mutex::new(VecDeque::from([Ok(Some(supplement()))])),
+                    ..FakeDictionary::default()
+                };
+                let providers = FakeProviders {
+                    google: Mutex::new(VecDeque::from([Ok(remote_content("中文译文"))])),
+                    ..FakeProviders::default()
+                };
+                let config = TranslationConfig {
+                    provider: "google".into(),
+                    google_api_key: "test".into(),
+                    ..TranslationConfig::default()
+                };
+                let result = resolve_translation(
+                    &dictionary,
+                    &providers,
+                    &config,
+                    text,
+                    false,
+                    |_| Ok(()),
+                    || false,
+                )
+                .await
+                .unwrap();
+                assert_eq!(result.translated_text, "中文译文");
+                assert_eq!(result.source_lang, "auto");
+                assert_eq!(dictionary.supplements.lock().len(), 1);
+                assert_eq!(providers.calls.lock().len(), 1);
+            }
+        });
+    }
+
+    #[test]
+    fn local_lookup_respects_privacy_and_can_finish_before_enrichment() {
+        tauri::async_runtime::block_on(async {
+            for (suppress_supplement, defer) in [(true, false), (false, true)] {
+                let dictionary = FakeDictionary {
+                    local: Some(local_entry()),
+                    supplements: Mutex::new(VecDeque::from([Ok(Some(supplement()))])),
+                    local_error: None,
+                };
+                let providers = FakeProviders::default();
+                let config = TranslationConfig {
+                    suppress_supplement,
+                    ..TranslationConfig::default()
+                };
+                let result = resolve_translation(
+                    &dictionary,
+                    &providers,
+                    &config,
+                    "hello",
+                    defer,
+                    |_| Ok(()),
+                    || false,
+                )
+                .await
+                .unwrap();
+                assert_eq!(result.source_lang, "en");
+                assert_eq!(dictionary.supplements.lock().len(), 1);
+                assert!(providers.calls.lock().is_empty());
+            }
+        });
+    }
+
+    #[test]
     fn local_result_is_reported_before_enrichment() {
         tauri::async_runtime::block_on(async {
             let dictionary = FakeDictionary {
@@ -452,6 +474,7 @@ mod tests {
                 &providers,
                 &TranslationConfig::default(),
                 "hello",
+                false,
                 |stage| {
                     stages.push(stage);
                     Ok(())
@@ -465,11 +488,45 @@ mod tests {
             assert!(matches!(stages[0], ResolutionStage::InputAccepted { .. }));
             assert!(matches!(
                 stages[1],
-                ResolutionStage::LocalResultAvailable(_)
+                ResolutionStage::LocalResultAvailable(..)
             ));
             assert!(matches!(stages[2], ResolutionStage::EnrichmentAvailable(_)));
             assert!(matches!(stages[3], ResolutionStage::Completed(_)));
             assert!(providers.calls.lock().is_empty());
+        });
+    }
+
+    #[test]
+    fn empty_local_translation_is_a_miss_not_an_english_gloss() {
+        tauri::async_runtime::block_on(async {
+            let mut entry = local_entry();
+            entry.translated_text.clear();
+            entry.explains = vec!["an English gloss".into()];
+            let dictionary = FakeDictionary {
+                local: Some(entry),
+                ..Default::default()
+            };
+            let providers = FakeProviders {
+                google: Mutex::new(VecDeque::from([Ok(remote_content("中文译文"))])),
+                ..Default::default()
+            };
+            let config = TranslationConfig {
+                provider: "google".into(),
+                google_api_key: "fixture".into(),
+                ..Default::default()
+            };
+            let result = resolve_translation(
+                &dictionary,
+                &providers,
+                &config,
+                "hello",
+                false,
+                |_| Ok(()),
+                || false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.translated_text, "中文译文");
         });
     }
 
@@ -496,6 +553,7 @@ mod tests {
                 &providers,
                 &config,
                 "hello",
+                false,
                 |_| Ok(()),
                 || false,
             )
@@ -526,6 +584,7 @@ mod tests {
                 &providers,
                 &config,
                 "hello world",
+                false,
                 |_| Ok(()),
                 || false,
             )
@@ -552,6 +611,7 @@ mod tests {
                 &providers,
                 &config,
                 "hello world",
+                false,
                 |_| Ok(()),
                 || false,
             )
@@ -583,6 +643,7 @@ mod tests {
                     &providers,
                     &TranslationConfig::default(),
                     "hello",
+                    false,
                     |_| Ok(()),
                     || false,
                 )
@@ -609,6 +670,7 @@ mod tests {
                 &providers,
                 &TranslationConfig::default(),
                 "hello world",
+                false,
                 |_| Ok(()),
                 || false,
             )
@@ -645,6 +707,7 @@ mod tests {
                 &providers,
                 &config,
                 "hello",
+                false,
                 |_| Ok(()),
                 || false,
             )
@@ -686,6 +749,7 @@ mod tests {
                     &providers,
                     &config,
                     &sentence,
+                    false,
                     |_| Ok(()),
                     || false,
                 )
@@ -706,6 +770,7 @@ mod tests {
                     &FakeProviders::default(),
                     &config,
                     SOURCE_MARKER,
+                    false,
                     |_| Ok(()),
                     || false,
                 )
@@ -722,6 +787,7 @@ mod tests {
                     &providers,
                     &config,
                     SOURCE_MARKER,
+                    false,
                     |_| Ok(()),
                     || false,
                 )

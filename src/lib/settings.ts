@@ -7,6 +7,9 @@ export interface AppSettings {
   microsoftTranslatorKey: string
   microsoftTranslatorRegion: string
   googleApiKey: string
+  dictionarySupplementEnabled: boolean
+  shortcutWarning?: string
+  settingsWarning?: string
   clipboardFallbackEnabled: boolean
   ocrEndpoint: string
   ocrEngine: string
@@ -26,6 +29,7 @@ export const defaultSettings: AppSettings = {
   microsoftTranslatorKey: '',
   microsoftTranslatorRegion: '',
   googleApiKey: '',
+  dictionarySupplementEnabled: false,
   clipboardFallbackEnabled: false,
   ocrEndpoint: 'http://127.0.0.1:8866/ocr',
   ocrEngine: 'native_onnx',
@@ -74,6 +78,7 @@ export function isDefaultSettings(settings: AppSettings) {
     && settings.microsoftTranslatorKey === defaultSettings.microsoftTranslatorKey
     && settings.microsoftTranslatorRegion === defaultSettings.microsoftTranslatorRegion
     && settings.googleApiKey === defaultSettings.googleApiKey
+    && settings.dictionarySupplementEnabled === defaultSettings.dictionarySupplementEnabled
     && settings.clipboardFallbackEnabled === defaultSettings.clipboardFallbackEnabled
     && settings.ocrEndpoint === defaultSettings.ocrEndpoint
     && settings.ocrEngine === defaultSettings.ocrEngine

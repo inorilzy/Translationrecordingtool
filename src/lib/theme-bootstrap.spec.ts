@@ -65,7 +65,7 @@ describe('bootstrapTheme (async)', () => {
     // Re-import after resetModules to get fresh module with mocks applied
     const { bootstrapTheme: bt } = await import('./theme-bootstrap')
     await bt()
-    expect(mockInvoke).toHaveBeenCalledWith('get_settings')
+    expect(mockInvoke).toHaveBeenCalledWith('get_theme')
     expect(applyThemeCalls).toContain('dark')
   })
 
@@ -73,7 +73,7 @@ describe('bootstrapTheme (async)', () => {
     mockInvoke.mockRejectedValueOnce(new Error('connection refused'))
     const { bootstrapTheme: bt } = await import('./theme-bootstrap')
     await bt()
-    expect(mockInvoke).toHaveBeenCalledWith('get_settings')
+    expect(mockInvoke).toHaveBeenCalledWith('get_theme')
     expect(applyThemeCalls).toContain(defaultSettings.theme)
   })
 

@@ -27,7 +27,7 @@ export function resolveInitialTheme(
  */
 export async function bootstrapTheme() {
   try {
-    const settings = await invoke<Partial<AppSettings>>('get_settings')
+    const settings = await invoke<Partial<AppSettings>>('get_theme')
     applyTheme(resolveInitialTheme(settings))
   } catch (e) {
     console.error('读取持久化设置失败，使用默认主题:', e)

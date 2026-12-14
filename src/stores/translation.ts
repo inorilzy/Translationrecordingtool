@@ -58,22 +58,64 @@ export const useTranslationStore = defineStore('translation', () => {
   let screenshotOperationId = 0
   let activeScreenshotRequestId: number | null = null
 
+  let manualRevision = 0
+  let ocrRevision = 0
+  let dirtyInput = false
+
   function setManualInputText(text: string) {
+    ++manualRevision
+    dirtyInput = text.length > 0
+    clearImageOverlay()
     manualInputText.value = text
   }
 
   function acceptOcrSourceText(payload: OcrSourceTextPayload) {
-    if (typeof payload === 'string') {
-      manualInputText.value = payload
-      return
-    }
-
-    if (payload.requestId === null || payload.requestId === activeScreenshotRequestId) {
+    // The popup OCR has no main-window request ID and may not replace a draft.
+    if (typeof payload === 'string' || payload.requestId === null) {
+      if (!dirtyInput && !loading.value) {
+        manualInputText.value = typeof payload === 'string' ? payload : payload.text
+        clearImageOverlay()
+      }
+    } else if (payload.requestId === activeScreenshotRequestId && ocrRevision === manualRevision) {
       manualInputText.value = payload.text
+      dirtyInput = false
     }
   }
 
   let historyLoadId = 0
+  const pendingEnrichment = new Map<number, Translation>()
+
+  function sameLookup(a: Translation, b: Translation) {
+    return a.id != null && a.id === b.id && a.access_count === b.access_count
+      && a.created_at === b.created_at
+  }
+
+  function acceptEnrichment(record: Translation) {
+    // Events can arrive before the command response or after a later lookup.
+    if (record.id == null) return
+    const pending = pendingEnrichment.get(record.id)
+    if (loading.value && (!pending || pending.access_count <= record.access_count)) {
+      pendingEnrichment.set(record.id, record)
+    }
+    const merge = (item: Translation) => sameLookup(item, record)
+      ? { ...record, is_favorite: item.is_favorite } : item
+    if (currentTranslation.value) currentTranslation.value = merge(currentTranslation.value)
+    if (imageOverlay.value) imageOverlay.value.record = merge(imageOverlay.value.record)
+    if (history.value.some(item => sameLookup(item, record))) {
+      ++historyLoadId
+      history.value = history.value.map(merge)
+    }
+  }
+
+  function publish(record: Translation) {
+    const enriched = record.id != null && pendingEnrichment.get(record.id)
+    const result = enriched && sameLookup(enriched, record)
+      ? { ...enriched, is_favorite: record.is_favorite } : record
+    ++historyLoadId
+    history.value = mergeTranslationIntoHistory(history.value, result)
+    currentTranslation.value = result
+    return result
+  }
 
   async function loadHistory(isCurrent: () => boolean = () => true) {
     const loadId = ++historyLoadId
@@ -119,7 +161,11 @@ export const useTranslationStore = defineStore('translation', () => {
         isFavorite,
       })
 
+      ++historyLoadId
       history.value = updateHistoryFavoriteState(history.value, id, isFavorite ? 1 : 0)
+      if (imageOverlay.value?.record.id === id) {
+        imageOverlay.value.record = { ...imageOverlay.value.record, is_favorite: isFavorite ? 1 : 0 }
+      }
       if (currentTranslation.value?.id === id) {
         currentTranslation.value = {
           ...currentTranslation.value,
@@ -144,13 +190,13 @@ export const useTranslationStore = defineStore('translation', () => {
 
     try {
       const persisted = await invoke<Translation>('translate_from_clipboard')
-      currentTranslation.value = persisted
-      history.value = mergeTranslationIntoHistory(history.value, persisted)
-      return persisted
+      clearImageOverlay()
+      return publish(persisted)
     } catch (e) {
       error.value = formatStoreError('翻译失败', e)
       return null
     } finally {
+      pendingEnrichment.clear()
       loading.value = false
     }
   }
@@ -166,13 +212,13 @@ export const useTranslationStore = defineStore('translation', () => {
 
     try {
       const persisted = await invoke<Translation>('translate_text', { text })
-      currentTranslation.value = persisted
-      history.value = mergeTranslationIntoHistory(history.value, persisted)
-      return persisted
+      clearImageOverlay()
+      return publish(persisted)
     } catch (e) {
       error.value = formatStoreError('翻译失败', e)
       return null
     } finally {
+      pendingEnrichment.clear()
       loading.value = false
     }
   }
@@ -196,11 +242,12 @@ export const useTranslationStore = defineStore('translation', () => {
         return null
       }
 
-      const persisted = overlay.record
-      currentTranslation.value = persisted
-      manualInputText.value = persisted.source_text
-      history.value = mergeTranslationIntoHistory(history.value, persisted)
-      imageOverlay.value = overlay
+      const persisted = publish(overlay.record)
+      if (ocrRevision === manualRevision) {
+        manualInputText.value = persisted.source_text
+        dirtyInput = false
+        imageOverlay.value = { ...overlay, record: persisted }
+      }
       return persisted
     } catch (e) {
       if (operationId === screenshotOperationId) {
@@ -215,6 +262,7 @@ export const useTranslationStore = defineStore('translation', () => {
     } finally {
       if (operationId === screenshotOperationId) {
         activeScreenshotRequestId = null
+        pendingEnrichment.clear()
         loading.value = false
       }
     }
@@ -230,6 +278,8 @@ export const useTranslationStore = defineStore('translation', () => {
       return null
     }
 
+    clearImageOverlay()
+    ocrRevision = manualRevision
     const operationId = ++screenshotOperationId
     activeScreenshotRequestId = null
     loading.value = true
@@ -251,6 +301,7 @@ export const useTranslationStore = defineStore('translation', () => {
       if (operationId === screenshotOperationId) {
         error.value = formatStoreError('图片 OCR 翻译失败', e)
         activeScreenshotRequestId = null
+        pendingEnrichment.clear()
         loading.value = false
       }
       return null
@@ -263,6 +314,8 @@ export const useTranslationStore = defineStore('translation', () => {
       return null
     }
 
+    clearImageOverlay()
+    ocrRevision = manualRevision
     const operationId = ++screenshotOperationId
     activeScreenshotRequestId = null
     loading.value = true
@@ -289,6 +342,7 @@ export const useTranslationStore = defineStore('translation', () => {
           error.value = formatStoreError('截图 OCR 翻译失败', e)
         }
         activeScreenshotRequestId = null
+        pendingEnrichment.clear()
         loading.value = false
       }
       return null
@@ -305,6 +359,7 @@ export const useTranslationStore = defineStore('translation', () => {
     setManualInputText,
     clearImageOverlay,
     acceptOcrSourceText,
+    acceptEnrichment,
     translateFromClipboard,
     translateText,
     translateImage,

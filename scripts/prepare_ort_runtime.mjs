@@ -7,8 +7,7 @@
 // on Windows for the stricter manifest mode.
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { copyFile, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -60,15 +59,6 @@ async function sha256(path) {
   return digest.digest('hex')
 }
 
-async function exists(path) {
-  try {
-    await stat(path)
-    return true
-  } catch {
-    return false
-  }
-}
-
 async function download(url, target) {
   const response = await fetch(url, { redirect: 'follow' })
   if (!response.ok) {
@@ -91,7 +81,13 @@ function signMacLibrary(path) {
   }
 }
 
-async function prepare(options) {
+export async function prepare(options, {
+  binaries = BINARIES,
+  cache = join(ROOT, '.cache', 'ort'),
+  fetchArchive = download,
+  unpack = extract,
+  sign = signMacLibrary,
+} = {}) {
   const source = ARCHIVES[options.platform]
   if (!source) {
     throw new Error(
@@ -100,40 +96,59 @@ async function prepare(options) {
     )
   }
 
-  const target = join(BINARIES, source.target)
-  if (!options.force && (await exists(target))) {
-    console.log(`[cache] ${target}`)
-    return
-  }
-
-  const work = await mkdtemp(join(tmpdir(), 'ort-'))
+  // Cache the pinned *archive*, not a mutable or differently signed library.
+  // Verify a private copy, then extract, sign and publish with one local rename.
+  await mkdir(binaries, { recursive: true })
+  await mkdir(cache, { recursive: true })
+  const target = join(binaries, source.target)
+  const cached = join(cache, `${options.platform}-${ORT_VERSION}-${source.archiveName}`)
+  const work = await mkdtemp(join(binaries, '.ort-staging-'))
   try {
     const archive = join(work, source.archiveName)
-    console.log(`[download] ${source.url}`)
-    await download(source.url, archive)
-    const actual = await sha256(archive)
-    if (actual !== source.sha256) {
-      throw new Error(`SHA-256 mismatch: expected ${source.sha256}, got ${actual}`)
+    let verified = false
+    if (!options.force) {
+      try {
+        if ((await lstat(cached)).isFile()) {
+          await copyFile(cached, archive)
+          verified = (await sha256(archive)) === source.sha256
+        }
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error
+      }
+    }
+    if (!verified) {
+      console.log(`[download] ${source.url}`)
+      await fetchArchive(source.url, archive)
+      const actual = await sha256(archive)
+      if (actual !== source.sha256) {
+        throw new Error(`SHA-256 mismatch: expected ${source.sha256}, got ${actual}`)
+      }
+      const staging = await mkdtemp(join(cache, 'staging-'))
+      try {
+        await copyFile(archive, join(staging, source.archiveName))
+        await rename(join(staging, source.archiveName), cached)
+      } finally {
+        await rm(staging, { recursive: true, force: true })
+      }
     }
 
-    extract(archive, work)
+    unpack(archive, work)
     const extracted = join(work, ...source.libraryPath.split('/'))
-    if (!(await exists(extracted))) {
-      throw new Error(`archive does not contain ${source.libraryPath}`)
-    }
-
-    await mkdir(BINARIES, { recursive: true })
-    await copyFile(extracted, target)
-    signMacLibrary(target)
+    const file = await lstat(extracted)
+    if (!file.isFile() || !file.size) throw new Error('Invalid ONNX Runtime library')
+    if (options.platform === 'darwin-arm64') sign(extracted)
+    await rename(extracted, target)
     console.log(`[ok] ${target}`)
   } finally {
     await rm(work, { recursive: true, force: true })
   }
 }
 
-try {
-  await prepare(parseArgs(process.argv.slice(2)))
-} catch (error) {
-  console.error(`[ort-runtime] ${error.message}`)
-  process.exit(1)
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    await prepare(parseArgs(process.argv.slice(2)))
+  } catch (error) {
+    console.error(`[ort-runtime] ${error.message}`)
+    process.exit(1)
+  }
 }

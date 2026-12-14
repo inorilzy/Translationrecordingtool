@@ -548,3 +548,70 @@ describe('useTranslationStore', () => {
     })
   })
 })
+
+describe('asynchronous results are correlated with the original lookup and input', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    invokeMock.mockReset()
+  })
+
+  it('keeps user corrections across both OCR backfill and final overlay', async () => {
+    const pending = deferred<unknown>()
+    invokeMock.mockResolvedValueOnce(22).mockImplementationOnce(() => pending.promise)
+    const store = useTranslationStore()
+    const result = store.translateImage('first-image')
+    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(2))
+    store.setManualInputText('my edit')
+    store.acceptOcrSourceText({ requestId: 22, text: 'old' })
+    store.acceptOcrSourceText('popup')
+    pending.resolve({ record: createTranslationRecord({ sourceText: 'old' }) })
+    await result
+    expect(store.manualInputText).toBe('my edit')
+    expect(store.imageOverlay).toBeNull()
+  })
+
+  it.each(['text', 'clipboard'])('clears a previous overlay on %s', async kind => {
+    const store = useTranslationStore()
+    invokeMock.mockResolvedValueOnce(1).mockResolvedValueOnce({
+      imageBase64: 'img', record: createTranslationRecord({}),
+    }).mockResolvedValueOnce(createTranslationRecord({ id: 2 }))
+    await store.translateImage('img')
+    expect(store.imageOverlay).not.toBeNull()
+    if (kind === 'text') await store.translateText('two')
+    else await store.translateFromClipboard()
+    expect(store.imageOverlay).toBeNull()
+  })
+
+  it('applies a fast enrichment only to the matching pending command', async () => {
+    const store = useTranslationStore()
+    const current = { ...createTranslationRecord({}), access_count: 2 }
+    const reply = deferred<Translation>()
+    invokeMock.mockImplementationOnce(() => reply.promise)
+    const pending = store.translateText('hello')
+    store.acceptEnrichment({ ...current, examples: ['new'] })
+    store.acceptEnrichment({ ...current, access_count: 1, examples: ['late'] })
+    reply.resolve(current)
+    await pending
+    expect(store.currentTranslation?.examples).toEqual(['new'])
+    expect(store.history[0].access_count).toBe(2)
+  })
+
+  it('rejects stale history and enrichment after a favorite change or newer lookup', async () => {
+    const store = useTranslationStore()
+    const current = createTranslationRecord({})
+    const snapshot = deferred<Translation[]>()
+    invokeMock.mockResolvedValueOnce(current).mockImplementationOnce(() => snapshot.promise)
+      .mockResolvedValueOnce(undefined)
+    await store.translateText('hello')
+    const loading = store.loadHistory()
+    await store.toggleFavorite(1, true)
+    snapshot.resolve([current])
+    await loading
+    store.acceptEnrichment({ ...current, access_count: -1, translated_text: 'old' })
+    expect(store.history[0].translated_text).toBe('你好')
+    expect(store.history[0].is_favorite).toBe(1)
+    store.acceptEnrichment({ ...current, examples: ['new'] })
+    expect(store.currentTranslation?.examples).toEqual(['new'])
+    expect(store.currentTranslation?.is_favorite).toBe(1)
+  })
+})

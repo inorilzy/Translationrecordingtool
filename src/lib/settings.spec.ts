@@ -24,6 +24,7 @@ describe('normalizeSettings', () => {
   it('merges partial settings with defaults', () => {
     const result = normalizeSettings({ theme: 'dark' })
     expect(result.theme).toBe('dark')
+    expect(result.dictionarySupplementEnabled).toBe(false)
     expect(result.apiKey).toBe(defaultSettings.apiKey)
     expect(result.translationProvider).toBe(defaultSettings.translationProvider)
     expect(result.microsoftTranslatorKey).toBe(defaultSettings.microsoftTranslatorKey)
@@ -41,6 +42,7 @@ describe('normalizeSettings', () => {
       microsoftTranslatorKey: 'ms-key',
       microsoftTranslatorRegion: 'eastasia',
       googleApiKey: '',
+      dictionarySupplementEnabled: true,
       clipboardFallbackEnabled: true,
       ocrEndpoint: 'http://127.0.0.1:8866/ocr',
       ocrEngine: 'native_onnx',

@@ -32,12 +32,11 @@ const eventMocks = vi.hoisted(() => {
 })
 
 const coreMocks = vi.hoisted(() => ({
-  invoke: vi.fn(),
+  invoke: vi.fn().mockResolvedValue({ theme: 'light' }),
 }))
 
 const settingsMocks = vi.hoisted(() => ({
   applyTheme: vi.fn(),
-  getSettingsSnapshot: vi.fn().mockResolvedValue({ theme: 'light' }),
 }))
 
 vi.mock('@tauri-apps/api/webviewWindow', () => ({
@@ -60,7 +59,6 @@ vi.mock('@tauri-apps/api/core', () => ({
 vi.mock('../lib/settings', () => ({
   applyTheme: settingsMocks.applyTheme,
   defaultSettings: { theme: 'light' },
-  getSettingsSnapshot: settingsMocks.getSettingsSnapshot,
 }))
 
 import PopupWindow from './PopupWindow.vue'
@@ -85,6 +83,12 @@ function translationRecord(overrides: Partial<TranslationRecord> = {}): Translat
     is_favorite: 0,
     ...overrides,
   }
+}
+
+function deferFavoriteSave() {
+  let finishSave!: () => void
+  coreMocks.invoke.mockReturnValueOnce(new Promise<void>(resolve => { finishSave = resolve }))
+  return finishSave
 }
 
 async function mountPopup() {
@@ -150,6 +154,19 @@ describe('PopupWindow runtime contract', () => {
     ]) {
       expect(eventMocks.unlisteners[eventName]).toHaveBeenCalledTimes(1)
     }
+  })
+
+  it('requests only the theme and ignores late results from an older popup', async () => {
+    const wrapper = await mountPopup()
+    expect(coreMocks.invoke).toHaveBeenCalledWith('get_theme')
+    expect(coreMocks.invoke).not.toHaveBeenCalledWith('get_settings')
+    await emitPopupEvent('translation-started', { requestId: 4, message: '第四次翻译' })
+    await emitPopupEvent('translation-result', { ...translationRecord(), requestId: 3 })
+    await emitPopupEvent('translation-failed', { requestId: 3, message: '上一次失败' })
+    expect(wrapper.text()).toContain('第四次翻译')
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    expect(coreMocks.invoke).toHaveBeenCalledWith('dismiss_popup', { requestId: 4 })
+    wrapper.unmount()
   })
 
   it('renders a terminal error when popup-ready signaling fails', async () => {
@@ -225,6 +242,49 @@ describe('PopupWindow runtime contract', () => {
     expect(settingsMocks.applyTheme).toHaveBeenLastCalledWith('dark')
   })
 
+  it.each(['before', 'after'])('keeps the new favorite when enrichment arrives %s the save resolves', async (timing) => {
+    const wrapper = await mountPopup()
+    const result = { ...translationRecord(), requestId: 7 }
+    await emitPopupEvent('translation-result', result)
+    const finishSave = deferFavoriteSave()
+    await wrapper.get('.favorite-btn').trigger('click')
+    expect(coreMocks.invoke).toHaveBeenCalledWith('toggle_favorite', { id: 1, isFavorite: true })
+
+    const enrich = () => emitPopupEvent('translation-update', { ...result, examples: ['Hello, world!'] })
+    if (timing === 'before') await enrich()
+    expect(wrapper.get('.favorite-btn').text()).toBe('☆ 收藏')
+    finishSave()
+    await flushPromises()
+    if (timing === 'after') await enrich()
+
+    expect(wrapper.text()).toContain('Hello, world!')
+    expect(wrapper.get('.favorite-btn').text()).toBe('★ 已收藏')
+    await wrapper.get('.favorite-btn').trigger('click')
+    expect(coreMocks.invoke).toHaveBeenLastCalledWith('toggle_favorite', { id: 1, isFavorite: false })
+    await emitPopupEvent('translation-update', { ...result, is_favorite: 1 })
+    expect(wrapper.get('.favorite-btn').text()).toBe('☆ 收藏')
+
+    await emitPopupEvent('translation-result', { ...result, requestId: 8, is_favorite: 1 })
+    expect(wrapper.get('.favorite-btn').text()).toBe('★ 已收藏')
+    wrapper.unmount()
+  })
+
+  it.each([
+    { requestId: 8, id: 1 },
+    { requestId: 7, id: 2 },
+  ])('does not apply a pending save to request $requestId, record $id', async ({ requestId, id }) => {
+    const wrapper = await mountPopup()
+    await emitPopupEvent('translation-result', { ...translationRecord(), requestId: 7 })
+    const finishSave = deferFavoriteSave()
+    await wrapper.get('.favorite-btn').trigger('click')
+
+    await emitPopupEvent('translation-result', { ...translationRecord({ id }), requestId })
+    finishSave()
+    await flushPromises()
+    expect(wrapper.get('.favorite-btn').text()).toBe('☆ 收藏')
+    wrapper.unmount()
+  })
+
   it('keeps favorite and main-window actions on their existing commands', async () => {
     coreMocks.invoke.mockResolvedValue(undefined)
     const wrapper = await mountPopup()
@@ -238,6 +298,6 @@ describe('PopupWindow runtime contract', () => {
 
     await wrapper.find('.main-entry-btn').trigger('click')
     expect(coreMocks.invoke).toHaveBeenCalledWith('open_main_translate_window')
-    expect(windowMocks.hide).toHaveBeenCalledTimes(1)
+    expect(coreMocks.invoke).toHaveBeenCalledWith('dismiss_popup', { requestId: 0 })
   })
 })

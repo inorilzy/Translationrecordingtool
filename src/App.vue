@@ -28,7 +28,7 @@ import { useRouter } from 'vue-router'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { darkTheme, type GlobalThemeOverrides } from 'naive-ui'
-import { useTranslationStore, type OcrSourceTextPayload } from './stores/translation'
+import { useTranslationStore, type OcrSourceTextPayload, type Translation } from './stores/translation'
 import { useSettingsStore } from './stores/settings'
 import AppShell from './components/AppShell.vue'
 
@@ -58,12 +58,16 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
     },
   }
 })
+let unlistenEnriched: (() => void) | null = null
 let unlistenOcrSourceText: (() => void) | null = null
 let unlistenNavigateToTranslate: (() => void) | null = null
 
 onMounted(async () => {
   await runStartupLoad(windowLabel, settingsStore, translationStore)
   if (windowLabel === 'main') {
+    unlistenEnriched = await listen<Translation>('translation-enriched', event => {
+      translationStore.acceptEnrichment(event.payload)
+    })
     unlistenOcrSourceText = await listen<OcrSourceTextPayload>('ocr-source-text', (event) => {
       translationStore.acceptOcrSourceText(event.payload)
     })
@@ -76,6 +80,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  unlistenEnriched?.()
   unlistenOcrSourceText?.()
   unlistenNavigateToTranslate?.()
 })
@@ -85,6 +90,12 @@ onUnmounted(() => {
   <n-config-provider :theme="naiveTheme" :theme-overrides="themeOverrides">
     <n-message-provider>
       <AppShell v-if="usesAppShell">
+        <div v-if="settingsStore.settings?.settingsWarning" role="alert">
+          {{ settingsStore.settings.settingsWarning }}
+        </div>
+        <div v-if="settingsStore.settings?.shortcutWarning" role="status">
+          {{ settingsStore.settings.shortcutWarning }}
+        </div>
         <router-view />
       </AppShell>
       <router-view v-else />
